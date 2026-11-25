@@ -323,14 +323,19 @@ def cmd_ui(
         rows = payload.get("data") if isinstance(payload, dict) else payload
         return rows if isinstance(rows, list) else []
 
+    def fetch_wallet() -> dict:
+        return history_client.futures_wallet(config.margin_asset)
+
     service = BotService(
         config,
         builder=lambda want_live: build_clients(config, live=want_live),
         guards_factory=lambda: _build_guards(config),
         log_handler=handler,
         orders_fetcher=fetch_recent_orders,
+        wallet_fetcher=fetch_wallet,
     )
     service.start_orders_refresh()
+    service.start_wallet_refresh()
     try:
         ui = UiServer(service, host=host, port=port, log_handler=handler)
     except OSError as exc:

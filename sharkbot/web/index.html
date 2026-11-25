@@ -360,6 +360,17 @@
   </section>
 
   <section>
+    <h2>Wallet</h2>
+    <div class="grid" style="margin-top:12px">
+      <span class="k">Balance</span><span class="v mono" id="walBalance">—</span>
+      <span class="k">Withdrawable</span><span class="v mono" id="walWithdraw">—</span>
+      <span class="k">Locked</span><span class="v mono" id="walLocked">—</span>
+      <span class="k">Unrealised PnL</span><span class="v mono" id="walPnl">—</span>
+    </div>
+    <p class="note" id="walNote" style="display:none"></p>
+  </section>
+
+  <section>
     <h2>Position</h2>
     <div id="posBanner" class="banner"></div>
     <div class="grid">
@@ -656,6 +667,21 @@ function render(data) {
   setText("ordersPlaced", botFills, botFills > 0 ? "pos" : "flat");
   setText("cycles", bot.cycles ?? 0);
   setText("uptime", fmtUptime(bot.uptime_s));
+
+  /* wallet */
+  const wallet = data.wallet;
+  const walNote = $("walNote");
+  if (wallet) {
+    setText("walBalance", fmtMoney(Number(wallet.walletBalance || 0), false));
+    setText("walWithdraw", fmtMoney(Number(wallet.withdrawableBalance || 0), false));
+    setText("walLocked", fmtMoney(Number(wallet.lockedBalance || 0), false));
+    const walPnl = Number(wallet.unrealisedPnlIsolated || 0);
+    setText("walPnl", fmtMoney(walPnl, true), cls(walPnl));
+    walNote.style.display = "none";
+  } else {
+    walNote.style.display = "block";
+    walNote.textContent = data.wallet_error ? "Wallet unreadable: " + data.wallet_error : "Wallet loading…";
+  }
 
   /* position */
   const pos = bot.position;

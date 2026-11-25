@@ -81,6 +81,8 @@ class BotService:
         join_timeout: float = 15.0,
         orders_fetcher: Callable[[], list[dict[str, Any]]] | None = None,
         orders_interval: float = 10.0,
+        wallet_fetcher: Callable[[], dict[str, Any]] | None = None,
+        wallet_interval: float = 5.0,
     ) -> None:
         self.config = config
         self._builder = builder
@@ -111,6 +113,16 @@ class BotService:
         self._orders_thread: threading.Thread | None = None
         self._orders_stop = threading.Event()
         self._orders_lock = threading.Lock()
+
+        # Wallet snapshot as the EXCHANGE reports it, cached by a background poll
+        # so a read of /api/state never blocks on a network call.
+        self._wallet_fetcher = wallet_fetcher
+        self._wallet_interval = max(2.0, float(wallet_interval))
+        self._wallet: dict[str, Any] | None = None
+        self._wallet_error: str | None = None
+        self._wallet_thread: threading.Thread | None = None
+        self._wallet_stop = threading.Event()
+        self._wallet_lock = threading.Lock()
 
     # ------------------------------------------------------------- lifecycle
     @property
@@ -368,6 +380,38 @@ class BotService:
     def stop_orders_refresh(self) -> None:
         self._orders_stop.set()
 
+    def start_wallet_refresh(self) -> None:
+        """Begin polling the exchange's wallet snapshot in the background."""
+        if self._wallet_fetcher is None or self._wallet_thread is not None:
+            return
+        thread = threading.Thread(
+            target=self._wallet_loop, name="sharkbot-wallet", daemon=True
+        )
+        self._wallet_thread = thread
+        thread.start()
+
+    def stop_wallet_refresh(self) -> None:
+        self._wallet_stop.set()
+
+    def _wallet_loop(self) -> None:
+        self._refresh_wallet()
+        while not self._wallet_stop.wait(self._wallet_interval):
+            self._refresh_wallet()
+
+    def _refresh_wallet(self) -> None:
+        """Read-only wallet poll. Never raises, never blocks the bot loop."""
+        if self._wallet_fetcher is None:
+            return
+        try:
+            wallet = self._wallet_fetcher()
+        except Exception as exc:  # noqa: BLE001 - reported on the dashboard
+            with self._wallet_lock:
+                self._wallet_error = f"{type(exc).__name__}: {exc}"
+            return
+        with self._wallet_lock:
+            self._wallet = wallet
+            self._wallet_error = None
+
     def _orders_loop(self) -> None:
         self._refresh_orders()
         while not self._orders_stop.wait(self._orders_interval):
@@ -468,4 +512,7 @@ class BotService:
         with self._orders_lock:
             payload["recent_orders"] = list(self._recent_orders)
             payload["orders_error"] = self._orders_error
+        with self._wallet_lock:
+            payload["wallet"] = self._wallet
+            payload["wallet_error"] = self._wallet_error
         return payload
