@@ -134,6 +134,7 @@ class BotService:
                     feed=feed,
                     guards=self._guards_factory(),
                     clock=self._clock,
+                    live=want_live,
                 )
             except Exception as exc:  # noqa: BLE001 - reported to the dashboard
                 self.last_start_error = f"{type(exc).__name__}: {exc}"
