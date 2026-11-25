@@ -90,10 +90,9 @@ position is reported rather than silently abandoned.
 ## 4a. Web dashboard
 
 ```
-python -m sharkbot ui                      # open the page, press Start
-python -m sharkbot ui --autostart          # start trading as soon as it is up
-python -m sharkbot ui --port 9000          # another port
-python -m sharkbot ui --live --autostart   # LIVE mode (real orders)
+python -m sharkbot ui                # open the page, press Start (never auto-runs)
+python -m sharkbot ui --port 9000    # another port
+python -m sharkbot ui --live         # start in LIVE mode (real orders)
 ```
 
 Then open **http://127.0.0.1:8777/**. The page shows the live price, the

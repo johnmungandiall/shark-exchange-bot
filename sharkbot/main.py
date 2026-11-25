@@ -296,7 +296,6 @@ def cmd_ui(
     *,
     host: str,
     port: int,
-    autostart: bool,
     live: bool,
 ) -> int:
     """Serve the dashboard and let it drive the bot."""
@@ -342,11 +341,7 @@ def cmd_ui(
     print(f"Dashboard : {ui.url}")
     print(f"Mode      : {'LIVE' if config.live else 'PAPER'} (the page can start either)")
     print("Stop with Ctrl+C.")
-    if autostart:
-        result = service.start(live=live)
-        print(f"Autostart : {result.get('message')}")
-    else:
-        print("Autostart : off — press Start in the dashboard")
+    print("The bot does not start automatically — press Start in the dashboard.")
 
     try:
         ui.serve_forever()
@@ -385,9 +380,6 @@ def main(argv: list[str] | None = None) -> int:
     ui_parser.add_argument("--host", default="127.0.0.1", help="bind address (localhost only)")
     ui_parser.add_argument("--port", type=int, default=8777, help="port to listen on")
     ui_parser.add_argument("--live", action="store_true", help="start the bot in LIVE mode")
-    ui_parser.add_argument(
-        "--autostart", action="store_true", help="start the bot as soon as the server is up"
-    )
     ui_parser.add_argument("-v", "--verbose", action="store_true")
 
     args = parser.parse_args(argv)
@@ -415,7 +407,6 @@ def main(argv: list[str] | None = None) -> int:
                 config,
                 host=args.host,
                 port=args.port,
-                autostart=bool(getattr(args, "autostart", False)),
                 live=bool(getattr(args, "live", False)),
             )
         if command == "run":
