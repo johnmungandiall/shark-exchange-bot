@@ -383,6 +383,16 @@
     </p>
   </section>
 
+  <section>
+    <h2>Order settings</h2>
+    <div id="orderFields"></div>
+    <button id="btnApplyOrderSettings" class="primary" style="width:100%">Apply order settings</button>
+    <p class="note" id="orderNote">
+      Leverage and margin mode apply best when no position is open; sizing uses
+      them from the next order.
+    </p>
+  </section>
+
   <section class="wide">
     <h2>Recent orders — as the exchange recorded them</h2>
     <p class="note" id="ordersNote" style="margin:0 0 10px">loading…</p>
@@ -527,6 +537,7 @@ function render(data) {
   $("btnClose").disabled = busy;
   $("btnApplyParams").disabled = busy;
   renderParams(data);
+  renderOrderSettings(data);
   renderOrders(data);
 
   if (!bot) {
@@ -982,6 +993,80 @@ $("btnApplyParams").addEventListener("click", () => {
     return;
   }
   act("params", body);
+});
+
+/* ------------------------------------------------------- order settings */
+const ORDER_SPECS = [
+  { name: "leverage", label: "Leverage", unit: "x", min: 1, max: 100, step: 1, kind: "number",
+    help: "How much buying power each margin rupee gives." },
+  { name: "margin_mode", label: "Margin mode", unit: "", min: null, max: null, step: null, kind: "select",
+    help: "ISOLATED or CROSS." },
+  { name: "margin_per_trade_inr", label: "Margin per trade", unit: "INR", min: 0.01, max: 1e9, step: 1, kind: "number",
+    help: "Margin budget applied to every entry (unless a fixed quantity is set)." },
+  { name: "fixed_quantity", label: "Fixed quantity", unit: "SOLINR", min: 0, max: 1500, step: 0.01, kind: "number",
+    help: "Optional override; empty = size by margin." },
+];
+let orderBuilt = false;
+
+function renderOrderSettings(data) {
+  const values = data.order_settings || {};
+  const box = $("orderFields");
+  if (!orderBuilt && ORDER_SPECS.length) {
+    box.innerHTML = ORDER_SPECS.map((spec) => {
+      let control;
+      if (spec.kind === "select") {
+        control = `<select id="o_${spec.name}">` +
+          `<option value="ISOLATED">ISOLATED</option>` +
+          `<option value="CROSS">CROSS</option></select>`;
+      } else {
+        control = `<input type="number" id="o_${spec.name}" ` +
+          `step="${spec.step}" min="${spec.min}" max="${spec.max}" ` +
+          `inputmode="decimal" autocomplete="off">`;
+      }
+      return `<label class="pfield">` +
+        `<span class="plabel">${escapeHtml(spec.label)} <em>(${escapeHtml(spec.unit)})</em></span>` +
+        control +
+        `<span class="phelp">${escapeHtml(spec.help)}</span>` +
+        `</label>`;
+    }).join("");
+    orderBuilt = true;
+  }
+  ORDER_SPECS.forEach((spec) => {
+    const el = $("o_" + spec.name);
+    if (!el) return;
+    if (document.activeElement !== el) {
+      const value = values[spec.name];
+      if (spec.kind === "select") {
+        el.value = String(value || "ISOLATED").toUpperCase();
+      } else {
+        el.value = (value === null || value === undefined) ? "" : value;
+      }
+    }
+  });
+}
+
+$("btnApplyOrderSettings").addEventListener("click", () => {
+  if (busy) return;
+  const body = {};
+  let missing = null;
+  ORDER_SPECS.forEach((spec) => {
+    const el = $("o_" + spec.name);
+    if (spec.kind === "select") {
+      body[spec.name] = el ? el.value : "";
+      return;
+    }
+    const raw = el ? el.value.trim() : "";
+    if (raw === "") {
+      if (spec.name === "fixed_quantity") { body[spec.name] = ""; return; }
+      missing = spec.label;
+    }
+    body[spec.name] = raw;
+  });
+  if (missing) {
+    alert("Please fill in " + missing + ".");
+    return;
+  }
+  act("order-settings", body);
 });
 
 /* -------------------------------------------------------------------- poll */

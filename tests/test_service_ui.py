@@ -190,6 +190,48 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("no exchange", service.last_start_error)
 
+    def test_update_order_settings_applies_and_persists(self):
+        service = make_service(self.tmp)
+        result = service.update_order_settings(
+            {
+                "leverage": 25,
+                "margin_mode": "CROSS",
+                "margin_per_trade_inr": 150.0,
+                "fixed_quantity": "",
+            }
+        )
+        self.assertTrue(result["ok"], result.get("message"))
+        self.assertEqual(service.config.leverage, 25)
+        self.assertEqual(service.config.margin_mode, "CROSS")
+        self.assertEqual(service.config.margin_per_trade_inr, 150.0)
+        self.assertIsNone(service.config.fixed_quantity)
+        self.assertEqual(service.snapshot()["order_settings"]["leverage"], 25)
+        # persisted for the next start
+        from sharkbot.state import StateStore
+
+        saved = StateStore(service.config.state_file).load().order_params
+        self.assertIsNotNone(saved)
+        self.assertEqual(saved["leverage"], 25)
+
+    def test_update_order_settings_rejects_bad_values(self):
+        service = make_service(self.tmp)
+        good = {"leverage": 20, "margin_mode": "ISOLATED",
+                "margin_per_trade_inr": 100.0, "fixed_quantity": ""}
+        self.assertFalse(service.update_order_settings({**good, "leverage": 0})["ok"])
+        self.assertFalse(
+            service.update_order_settings({**good, "margin_mode": "WEIRD"})["ok"]
+        )
+        self.assertFalse(
+            service.update_order_settings(
+                {**good, "margin_per_trade_inr": "0"}
+            )["ok"]
+        )
+        self.assertFalse(
+            service.update_order_settings({"leverage": 20})["ok"]
+        )
+        # config untouched after a rejected edit
+        self.assertEqual(service.config.leverage, 20)
+
     def test_memory_log_handler_keeps_a_bounded_history(self):
         handler = MemoryLogHandler(capacity=3)
         import logging
@@ -291,6 +333,22 @@ class UiServerTests(unittest.TestCase):
         status, payload = self._post("/api/square-off", {}, header=True)
         self.assertEqual(status, 200)
         self.assertIn("flat", str(payload.get("message", "")).lower())
+
+    def test_order_settings_endpoint_requires_the_header(self):
+        body = {"leverage": 30, "margin_mode": "ISOLATED",
+                "margin_per_trade_inr": 200.0, "fixed_quantity": ""}
+        status, payload = self._post("/api/order-settings", body, header=False)
+        self.assertEqual(status, 403)
+        self.assertFalse(payload["ok"])
+
+    def test_order_settings_endpoint_updates(self):
+        body = {"leverage": 30, "margin_mode": "ISOLATED",
+                "margin_per_trade_inr": 200.0, "fixed_quantity": ""}
+        status, payload = self._post("/api/order-settings", body, header=True)
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"], payload.get("message"))
+        self.assertEqual(payload["order_settings"]["leverage"], 30)
+        self.assertEqual(self.service.config.leverage, 30)
 
 
 class OrchestratorControlTests(unittest.TestCase):

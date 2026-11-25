@@ -106,7 +106,6 @@ class EngineParams:
     exit_delay_s: float = 0.1
     flip_on_opposite: bool = False
     side_mode: SideMode = SideMode.BOTH
-    trail_open_only: bool = False
 
     def validate(self) -> None:
         if not math.isfinite(self.offset_pct) or self.offset_pct <= 0:
@@ -295,9 +294,11 @@ class IndexCrossEngine:
             decision = self._decide_flat(price, now, above, below)
         elif self.side is Side.CALL:
             self.highest = price if self.highest is None else max(self.highest, price)
+            self.lowest = price if self.lowest is None else min(self.lowest, price)
             decision = self._decide_call(price, now)
         else:
             self.lowest = price if self.lowest is None else min(self.lowest, price)
+            self.highest = price if self.highest is None else max(self.highest, price)
             decision = self._decide_put(price, now)
 
         self._trail(price)
@@ -468,22 +469,36 @@ class IndexCrossEngine:
         if self.side is Side.CALL:
             if params.trail_pct > 0 and self.highest is not None:
                 self.baseline = max(self.baseline, self.highest * (1 - distance))
+            # Bottom trail also applies in a position: the exit line may never
+            # sit more than bottom_trail_pct% above the lowest price seen in
+            # this trade, so a deep dip cannot leave the line stranded far
+            # above the market.
+            if (
+                params.trail_pct > 0
+                and params.bottom_trail_pct > 0
+                and self.lowest is not None
+            ):
+                self.baseline = min(
+                    self.baseline,
+                    self.lowest * (1 + params.bottom_trail_pct / 100.0),
+                )
             return
         if self.side is Side.PUT:
             if params.trail_pct > 0 and self.lowest is not None:
                 self.baseline = min(self.baseline, self.lowest * (1 + distance))
+            if (
+                params.trail_pct > 0
+                and params.bottom_trail_pct > 0
+                and self.highest is not None
+            ):
+                self.baseline = max(
+                    self.baseline,
+                    self.highest * (1 - params.bottom_trail_pct / 100.0),
+                )
             return
 
-        # flat
-        if self.flat_suppressed:
-            # an async square-off is still in flight: bank nothing
-            self.lowest_flat = None
-            return
-        self.lowest_flat = price if self.lowest_flat is None else min(self.lowest_flat, price)
-        if params.bottom_trail_pct > 0 and not params.trail_open_only:
-            self.baseline = min(
-                self.baseline, self.lowest_flat * (1 + params.bottom_trail_pct / 100.0)
-            )
+        # flat: the line freezes — no trailing while no position is open
+        return
 
     # -------------------------------------------------------------- reporting
     def describe(self) -> dict[str, Any]:

@@ -64,14 +64,16 @@ TUNABLES: tuple[Tunable, ...] = (
     ),
     Tunable(
         name="bottom_trail_pct",
-        label="Bottom trail (flat)",
+        label="Bottom trail",
         unit="%",
         minimum=0.0,
         maximum=100.0,
         step=0.001,
         help=(
-            "While flat, the line may only ratchet DOWN, this far above the "
-            "lowest price seen. Set 0 to switch the flat trail off."
+            "How close the line may sit to the adverse extreme while a position is "
+            "open: never more than this far from the lowest (LONG) / highest "
+            "(SHORT) price of the trade. When flat the line freezes. "
+            "Set 0 to switch it off."
         ),
     ),
     Tunable(

@@ -110,6 +110,13 @@ class UiServer:
             # accept either a flat body or {"params": {...}}
             values = body.get("params") if isinstance(body.get("params"), dict) else body
             return self.service.update_params(values)
+        if name == "order-settings":
+            values = (
+                body.get("order_settings")
+                if isinstance(body.get("order_settings"), dict)
+                else body
+            )
+            return self.service.update_order_settings(values)
         return {"ok": False, "message": f"unknown action {name!r}"}
 
     def read_page(self) -> bytes:

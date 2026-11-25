@@ -25,6 +25,7 @@ LOGGER = logging.getLogger("sharkbot.state")
 class BotState:
     engine: EngineState = field(default_factory=EngineState)
     engine_params: dict[str, Any] | None = None
+    order_params: dict[str, Any] | None = None
     ladders_rung: float | None = None
     believed_open_side: str | None = None
     believed_quantity: float | None = None
@@ -37,6 +38,7 @@ class BotState:
             "version": 1,
             "engine": self.engine.as_dict(),
             "engine_params": self.engine_params,
+            "order_params": self.order_params,
             "ladder_rung": self.ladders_rung,
             "believed_open_side": self.believed_open_side,
             "believed_quantity": self.believed_quantity,
@@ -60,6 +62,7 @@ class BotState:
         return cls(
             engine=engine,
             engine_params=_opt_dict(payload.get("engine_params")),
+            order_params=_opt_dict(payload.get("order_params")),
             ladders_rung=_opt_float(payload.get("ladder_rung")),
             believed_open_side=payload.get("believed_open_side"),
             believed_quantity=_opt_float(payload.get("believed_quantity")),

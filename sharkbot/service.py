@@ -22,6 +22,7 @@ from typing import Any, Callable
 from .config import BotConfig
 from .feed import PriceFeed
 from .orchestrator import Orchestrator
+from .ordersettings import apply_to_config, order_settings_view, validate_order_updates
 from .state import StateStore
 from .tunables import apply_tunables, params_dict, tunables_view
 
@@ -124,6 +125,15 @@ class BotService:
                 return {"ok": False, "message": "the bot is already running"}
             self.last_error = None
             self.last_start_error = None
+            # a saved order-setting edit wins over the environment defaults
+            saved_order = StateStore(self.config.state_file).load().order_params
+            if saved_order:
+                try:
+                    apply_to_config(self.config, saved_order)
+                except (ValueError, TypeError):
+                    LOGGER.warning(
+                        "saved order settings are unusable — keeping env defaults"
+                    )
             try:
                 client, broker = self._builder(want_live)
                 feed = PriceFeed(client, self.config.symbol, clock=self._clock)
@@ -254,6 +264,44 @@ class BotService:
             "params": params_dict(params),
         }
 
+    def update_order_settings(self, updates: object) -> dict[str, Any]:
+        """Validate, apply to config/broker and persist order-level settings."""
+        try:
+            values = validate_order_updates(updates)
+        except (ValueError, TypeError) as exc:
+            return {"ok": False, "message": str(exc)}
+
+        apply_to_config(self.config, values)
+
+        note = None
+        orchestrator = self._orchestrator
+        if self.running and orchestrator is not None:
+            broker = orchestrator.broker
+            if hasattr(broker, "margin_per_trade"):
+                broker.leverage = values["leverage"]
+                broker.margin_mode = values["margin_mode"]
+                broker.margin_per_trade = values["margin_per_trade_inr"]
+                broker.fixed_quantity = values["fixed_quantity"]
+            try:
+                result = broker.ensure_preferences()
+                if result.get("skipped"):
+                    note = "leverage/margin mode may apply once no position is open"
+            except Exception as exc:  # noqa: BLE001 - defer, never crash the dashboard
+                note = f"leverage/margin mode update deferred ({exc})"
+
+        store = StateStore(self.config.state_file)
+        state = store.load()
+        state.order_params = values
+        try:
+            store.save(state)
+        except OSError as exc:
+            return {"ok": False, "message": f"could not save the order settings: {exc}"}
+        LOGGER.info("order settings updated: %s", values)
+        message = "applied — the next order uses them"
+        if note:
+            message += f"; {note}"
+        return {"ok": True, "message": message, "order_settings": values}
+
     # ------------------------------------------------------------- orders
     def start_orders_refresh(self) -> None:
         """Begin polling the exchange's order history in the background."""
@@ -335,6 +383,7 @@ class BotService:
                 "margin_per_trade": self.config.margin_per_trade_inr,
                 "api_base": self.config.api_base,
             },
+            "order_settings": order_settings_view(self.config),
             "service": {
                 "started_at": self.started_at,
                 "started_live": self.started_live,

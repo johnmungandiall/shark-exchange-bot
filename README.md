@@ -125,8 +125,10 @@ line sits and how it trails, without editing `.env` or restarting:
   Line to enter. Upper level = `base × (1 + d)`, lower = `base × (1 − d)`.
 - **Trailing distance** (`trail_pct`) — how far the Base Line follows the best
   price while in a trade. The line sits `breakout + trailing` away from it.
-- **Bottom trail (flat)** (`bottom_trail_pct`) — while flat, the line may only
-  ratchet down, this far above the lowest price seen. `0` switches it off.
+- **Bottom trail** (`bottom_trail_pct`) — how close the line may sit to the
+  adverse extreme while a position is open: never more than this far from the
+  lowest (LONG) / highest (SHORT) price of the trade. When flat the line
+  freezes. `0` switches it off.
 - **Seed ticks** (`seed_ticks`) — distinct prices needed before the line forms.
 
 Type a value and press **Apply inputs**; the live line uses the new numbers from

@@ -188,26 +188,54 @@ class TrailingTests(unittest.TestCase):
         engine.on_tick(99.2, 2.0)
         self.assertLessEqual(engine.baseline, low_line)
 
-    def test_flat_bottom_trail_follows_down_only(self):
+    def test_flat_line_freezes_while_flat(self):
         engine = IndexCrossEngine(
-            params(bottom_trail_pct=0.5, side_mode=SideMode.UP)
+            params(trail_pct=0.05, bottom_trail_pct=0.5)
         )
         engine.on_tick(100.0, 0.0)
-        engine.on_tick(99.0, 1.0)
-        trailed = 99.0 * (1 + 0.5 / 100.0)
-        self.assertAlmostEqual(engine.baseline, trailed, places=9)
-        engine.on_tick(100.5, 2.0)  # price rises: the flat line must not follow
-        self.assertAlmostEqual(engine.baseline, trailed, places=9)
-
-    def test_flat_suppression_banks_no_watermark(self):
-        engine = IndexCrossEngine(
-            params(bottom_trail_pct=0.5, side_mode=SideMode.UP)
-        )
-        engine.on_tick(100.0, 0.0)
-        engine.set_flat_suppressed(True)
-        engine.on_tick(90.0, 1.0)
+        # small dips/rises inside the breakout band: no entry, and the flat
+        # line must not follow price (it freezes)
+        engine.on_tick(99.999, 1.0)
         self.assertEqual(engine.baseline, 100.0)
-        self.assertIsNone(engine.lowest_flat)
+        engine.on_tick(100.001, 2.0)
+        self.assertEqual(engine.baseline, 100.0)
+
+    def test_call_bottom_trail_caps_the_line_in_position(self):
+        engine = IndexCrossEngine(
+            params(trail_pct=0.05, bottom_trail_pct=0.5)
+        )
+        engine.on_tick(100.0, 0.0)          # line forms at 100
+        engine.on_tick(100.01, 1.0)         # CALL entry at 100.01
+        engine.on_tick(101.0, 2.0)          # new high: profit trail wants ~100.944
+        # bottom cap binds: line may not sit more than 0.5% above the lowest
+        # price seen in the trade (the 100.01 entry)
+        expected = 100.01 * (1 + 0.5 / 100.0)
+        self.assertAlmostEqual(engine.baseline, expected, places=9)
+        # price falls below the capped line -> exit on that very tick
+        self.assertIs(engine.on_tick(100.4, 3.0), Decision.EXIT)
+
+    def test_put_bottom_trail_caps_the_line_in_position(self):
+        engine = IndexCrossEngine(
+            params(trail_pct=0.05, bottom_trail_pct=0.5)
+        )
+        engine.on_tick(100.0, 0.0)          # line forms at 100
+        engine.on_tick(99.99, 1.0)          # PUT entry at 99.99
+        engine.on_tick(98.0, 2.0)           # new low: trail wants ~98.05
+        # bottom cap binds: line may not sit more than 0.5% below the highest
+        # price seen in the trade (the 99.99 entry)
+        expected = 99.99 * (1 - 0.5 / 100.0)
+        self.assertAlmostEqual(engine.baseline, expected, places=9)
+        # price rises above the capped line -> exit on that very tick
+        self.assertIs(engine.on_tick(99.5, 3.0), Decision.EXIT)
+
+    def test_no_trail_in_position_when_trail_is_zero(self):
+        engine = IndexCrossEngine(
+            params(trail_pct=0.0, bottom_trail_pct=0.5)
+        )
+        engine.on_tick(100.0, 0.0)
+        engine.on_tick(100.01, 1.0)         # CALL entry
+        engine.on_tick(101.0, 2.0)
+        self.assertEqual(engine.baseline, 100.0)  # no trailing at all
 
 
 class EntryZoneTests(unittest.TestCase):
