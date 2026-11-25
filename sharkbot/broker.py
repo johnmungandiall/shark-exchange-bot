@@ -377,9 +377,22 @@ class Broker:
         position = self.open_position()
         if position is None:
             return True
+        if not position.position_id:
+            raise BrokerError(
+                "the open position has no positionId, so it cannot be reduced "
+                "safely — check the exchange UI"
+            )
         self._cancel_open_orders()
+        # The exchange only reduces an EXISTING position when the order names it:
+        # ``placeType: POSITION`` plus ``positionId`` (documented on
+        # /v1/order/place-order).  Sending ``ORDER_FORM`` + ``reduceOnly``
+        # instead makes the exchange read it as a brand-new opening order for
+        # the full notional, which the wallet cannot margin — error 3018
+        # "Insufficient margin" on every square-off, so the position stays open
+        # forever and the bot can never take another trade.
         payload = {
-            "placeType": "ORDER_FORM",
+            "placeType": "POSITION",
+            "positionId": position.position_id,
             "quantity": position.quantity,
             "side": "SELL" if position.side == "LONG" else "BUY",
             "symbol": position.symbol,
