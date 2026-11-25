@@ -199,7 +199,7 @@ def cmd_status(config: BotConfig) -> int:
     print(f"State file  : {config.state_file}")
     print(f"Mode        : {'LIVE' if config.live else 'PAPER'}")
     print(f"Realised PnL: {state.realised_pnl:+.2f}")
-    print(f"Ladder rung : {state.ladder_rung}")
+    print(f"Ladder rung : {state.ladders_rung}")
     print(f"Believed    : {state.believed_open_side or 'flat'} "
           f"qty={state.believed_quantity}")
     engine = state.engine.as_dict()

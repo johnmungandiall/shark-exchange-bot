@@ -142,6 +142,25 @@ class ClockSync:
         return self._offset
 
 
+def _coerce_code(value: Any) -> Any:
+    """Normalise an exchange error code to an int when possible.
+
+    The exchange sends the code as a number OR as a string depending on the
+    endpoint.  The router compares codes against sets of ints (2305, 2306,
+    2312, 2313, 2314), so a string ``"2314"`` fails every comparison and turns
+    a tolerated "preference locked, keep the existing setting" into a fatal
+    error that stops the bot before it can place a single order.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return value
+
+
 class SharkError(RuntimeError):
     """An error the exchange returned, or a transport failure."""
 
@@ -156,7 +175,7 @@ class SharkError(RuntimeError):
     ) -> None:
         super().__init__(message)
         self.status = status
-        self.code = code
+        self.code = _coerce_code(code)
         self.payload = payload
         self.retryable = retryable
 
@@ -316,7 +335,9 @@ class SharkClient:
             payload = None
         else:
             if isinstance(payload, dict):
-                code = payload.get("code") or payload.get("errorCode") or payload.get("error")
+                code = _coerce_code(
+                    payload.get("code") or payload.get("errorCode") or payload.get("error")
+                )
                 message = str(
                     payload.get("message")
                     or payload.get("error")

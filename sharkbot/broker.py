@@ -283,8 +283,8 @@ class Broker:
         except SharkError as exc:
             if isinstance(exc.code, int) and exc.code in ERR_LEVERAGE_LOCKED:
                 LOGGER.warning(
-                    "leverage/margin mode not updated (%s) — the exchange reports an "
-                    "open order or position; keeping the existing setting",
+                    "leverage/margin mode could not be applied (%s) — keeping the "
+                    "account's existing setting and carrying on",
                     exc,
                 )
                 return {"skipped": True, "reason": str(exc)}
