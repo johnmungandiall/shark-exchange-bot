@@ -1,0 +1,552 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shark Exchange — Index Cross bot</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel-2: #1c2330;
+    --line: #2a3340;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --green: #3fb950;
+    --red: #f85149;
+    --amber: #d29922;
+    --blue: #58a6ff;
+    --purple: #bc8cff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding: 14px 20px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+  h1 {
+    font-size: 15px;
+    margin: 0;
+    font-weight: 650;
+    letter-spacing: .2px;
+  }
+  .chip {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: .6px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    text-transform: uppercase;
+    border: 1px solid transparent;
+  }
+  .chip.paper { background: #1f3a5f; color: var(--blue); border-color: #2b4f7d; }
+  .chip.live { background: #4a1d1d; color: var(--red); border-color: #7d2b2b; }
+  .chip.run { background: #16351f; color: var(--green); border-color: #23552f; }
+  .chip.stopped { background: #2c2c2c; color: var(--muted); border-color: #3a3a3a; }
+  .spacer { flex: 1; }
+
+  button {
+    font: inherit;
+    font-weight: 600;
+    font-size: 13px;
+    padding: 7px 14px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    color: var(--text);
+    cursor: pointer;
+    transition: background .12s, border-color .12s, opacity .12s;
+  }
+  button:hover:not(:disabled) { background: #242c3a; border-color: #3a4453; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  button.primary:hover:not(:disabled) { background: #2b7ef5; border-color: #2b7ef5; }
+  button.danger { background: #8b2c28; border-color: #a83a35; color: #fff; }
+  button.danger:hover:not(:disabled) { background: #a33631; }
+
+  main {
+    padding: 18px 20px 40px;
+    display: grid;
+    gap: 16px;
+    grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
+    max-width: 1500px;
+    margin: 0 auto;
+  }
+  section {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 14px 16px 16px;
+    min-width: 0;
+  }
+  section.wide { grid-column: 1 / -1; }
+  h2 {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: .9px;
+    color: var(--muted);
+    margin: 0 0 12px;
+    font-weight: 700;
+  }
+  .grid { display: grid; grid-template-columns: 1fr auto; gap: 7px 14px; }
+  .grid .k { color: var(--muted); font-size: 13px; }
+  .grid .v { font-variant-numeric: tabular-nums; font-weight: 600; text-align: right; }
+  .big {
+    font-size: 26px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -.5px;
+    line-height: 1.2;
+  }
+  .pos { color: var(--green); }
+  .neg { color: var(--red); }
+  .flat { color: var(--muted); }
+  .mono {
+    font-family: ui-monospace, SFMono-Regular, "Cascadia Code", Consolas, monospace;
+    font-size: 12.5px;
+  }
+  .note {
+    color: var(--muted);
+    font-size: 12px;
+    margin: 10px 0 0;
+    line-height: 1.45;
+  }
+  .banner {
+    padding: 9px 12px;
+    border-radius: 6px;
+    font-size: 13px;
+    margin-bottom: 12px;
+    border: 1px solid;
+  }
+  .banner.warn { background: #3a2d0d; border-color: #57430f; color: #e3b341; }
+  .banner.err { background: #3d1717; border-color: #5c2020; color: #ff9a94; }
+  .banner.ok { background: #12261a; border-color: #1d4029; color: #56d364; }
+  .banner:empty { display: none; }
+
+  #log {
+    background: #0a0d12;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 10px 12px;
+    height: 300px;
+    overflow-y: auto;
+    font-family: ui-monospace, SFMono-Regular, "Cascadia Code", Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.55;
+  }
+  .row { display: flex; gap: 9px; white-space: pre-wrap; word-break: break-word; }
+  .row .t { color: #4d5867; flex: none; }
+  .row .l { flex: none; width: 62px; font-weight: 700; }
+  .row .m { color: #b9c3ce; min-width: 0; }
+  .lv-INFO .l { color: var(--blue); }
+  .lv-WARNING .l { color: var(--amber); }
+  .lv-ERROR .l, .lv-CRITICAL .l { color: var(--red); }
+  .lv-DEBUG .l { color: #56606d; }
+  .lv-DEBUG .m { color: #6b7684; }
+
+  .bar {
+    height: 4px;
+    border-radius: 2px;
+    background: var(--line);
+    overflow: hidden;
+    margin-top: 10px;
+  }
+  .bar > i { display: block; height: 100%; background: var(--blue); transition: width .3s; }
+  .ladder { position: relative; height: 22px; margin-top: 12px; }
+  .ladder .track {
+    position: absolute; inset: 9px 0 auto; height: 4px;
+    background: var(--line); border-radius: 2px;
+  }
+  .ladder .fill {
+    position: absolute; left: 0; top: 9px; height: 4px;
+    background: var(--green); border-radius: 2px; transition: width .3s;
+  }
+  .ladder .mark {
+    position: absolute; top: 0; width: 2px; height: 22px;
+    background: var(--purple); transform: translateX(-1px);
+  }
+  .flag {
+    display: inline-block;
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    color: var(--muted);
+    margin: 3px 4px 0 0;
+  }
+  .flag.on { background: #3a2d0d; border-color: #57430f; color: var(--amber); }
+  .flag.bad { background: #3d1717; border-color: #5c2020; color: #ff9a94; }
+  footer {
+    text-align: center;
+    color: #4d5867;
+    font-size: 11.5px;
+    padding: 0 20px 28px;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Index Cross</h1>
+  <span id="modeChip" class="chip stopped">—</span>
+  <span id="runChip" class="chip stopped">stopped</span>
+  <span id="symbolChip" class="chip" style="color:var(--muted)">SOLINR</span>
+  <span class="spacer"></span>
+  <button id="btnStart" class="primary">Start (paper)</button>
+  <button id="btnStop" disabled>Stop</button>
+  <button id="btnClose" class="danger" disabled>Square off</button>
+</header>
+
+<main>
+  <section>
+    <h2>Price &amp; Base Line</h2>
+    <div class="big mono" id="price">—</div>
+    <div class="grid" style="margin-top:12px">
+      <span class="k">Upper breakout</span><span class="v mono" id="above">—</span>
+      <span class="k">Base Line</span><span class="v mono" id="baseline">—</span>
+      <span class="k">Lower breakout</span><span class="v mono" id="below">—</span>
+      <span class="k">Side</span><span class="v" id="side">flat</span>
+      <span class="k">Ticks</span><span class="v mono" id="ticks">0</span>
+    </div>
+    <p class="note" id="lineNote">Waiting for the first price tick…</p>
+  </section>
+
+  <section>
+    <h2>P&amp;L</h2>
+    <div class="big" id="totalPnl">—</div>
+    <div class="grid" style="margin-top:12px">
+      <span class="k">Realised</span><span class="v mono" id="realised">0.00</span>
+      <span class="k">Unrealised</span><span class="v mono" id="unrealised">—</span>
+      <span class="k">Trades</span><span class="v mono" id="trades">0</span>
+      <span class="k">Cycles</span><span class="v mono" id="cycles">0</span>
+      <span class="k">Uptime</span><span class="v mono" id="uptime">—</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>Position</h2>
+    <div id="posBanner" class="banner"></div>
+    <div class="grid">
+      <span class="k">Side</span><span class="v" id="posSide">flat</span>
+      <span class="k">Quantity</span><span class="v mono" id="posQty">—</span>
+      <span class="k">Entry</span><span class="v mono" id="posEntry">—</span>
+      <span class="k">Mark</span><span class="v mono" id="posMark">—</span>
+      <span class="k">Notional</span><span class="v mono" id="posNotional">—</span>
+      <span class="k">Margin</span><span class="v mono" id="posMargin">—</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>Target ladder</h2>
+    <div class="grid">
+      <span class="k">Next rung</span><span class="v mono" id="ladderRung">—</span>
+      <span class="k">Step</span><span class="v mono" id="ladderStep">—</span>
+      <span class="k">State</span><span class="v" id="ladderState">off</span>
+    </div>
+    <div class="ladder">
+      <div class="track"></div>
+      <div class="fill" id="ladderFill" style="width:0%"></div>
+      <div class="mark" id="ladderMark" style="left:0%"></div>
+    </div>
+    <p class="note" id="ladderNote">Booked profit counts toward the next rung.</p>
+  </section>
+
+  <section>
+    <h2>Guards &amp; settings</h2>
+    <div id="flags"></div>
+    <div class="grid" style="margin-top:12px">
+      <span class="k">Leverage</span><span class="v mono" id="cfgLeverage">—</span>
+      <span class="k">Margin mode</span><span class="v mono" id="cfgMarginMode">—</span>
+      <span class="k">Margin / trade</span><span class="v mono" id="cfgMargin">—</span>
+      <span class="k">Poll interval</span><span class="v mono" id="cfgPoll">—</span>
+    </div>
+  </section>
+
+  <section class="wide">
+    <h2>Activity log</h2>
+    <div id="log"><div class="row"><span class="m" style="color:#4d5867">waiting…</span></div></div>
+  </section>
+</main>
+
+<footer>
+  Local dashboard — bound to 127.0.0.1. Paper mode places no orders.
+</footer>
+
+<script>
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+let busy = false;
+
+/* ---------------------------------------------------------------- helpers */
+function fmtPrice(value) {
+  if (value === null || value === undefined) return "—";
+  return Number(value).toLocaleString("en-IN", { maximumFractionDigits: 4 });
+}
+function fmtMoney(value, withSign) {
+  if (value === null || value === undefined) return "—";
+  const n = Number(value);
+  const text = Math.abs(n).toLocaleString("en-IN", {
+    minimumFractionDigits: 2, maximumFractionDigits: 2,
+  });
+  if (!withSign) return (n < 0 ? "-" : "") + text;
+  return (n > 0 ? "+" : n < 0 ? "-" : "") + text;
+}
+function cls(value) {
+  if (value === null || value === undefined) return "flat";
+  const n = Number(value);
+  return n > 0 ? "pos" : n < 0 ? "neg" : "flat";
+}
+function fmtUptime(seconds) {
+  if (seconds === null || seconds === undefined) return "—";
+  const s = Math.floor(Number(seconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h) return `${h}h ${m}m`;
+  if (m) return `${m}m ${sec}s`;
+  return `${sec}s`;
+}
+function setText(id, text, extraClass) {
+  const el = $(id);
+  if (!el) return;
+  el.textContent = text;
+  if (extraClass !== undefined) {
+    el.classList.remove("pos", "neg", "flat");
+    if (extraClass) el.classList.add(extraClass);
+  }
+}
+
+/* ------------------------------------------------------------------- state */
+function render(data) {
+  const bot = data.bot;
+  const service = data.service || {};
+  const running = !!data.running;
+
+  document.body.dataset.running = running ? "1" : "0";
+
+  /* header chips */
+  const modeChip = $("modeChip");
+  const live = bot ? bot.mode === "LIVE" : !!service.started_live;
+  modeChip.textContent = live ? "LIVE" : "PAPER";
+  modeChip.className = "chip " + (live ? "live" : "paper");
+
+  const runChip = $("runChip");
+  runChip.textContent = running ? "running" : "stopped";
+  runChip.className = "chip " + (running ? "run" : "stopped");
+
+  const cfg = bot || data.config || {};
+  setText("symbolChip", cfg.symbol || "—");
+
+  /* buttons */
+  $("btnStart").disabled = running || busy;
+  $("btnStop").disabled = !running || busy;
+  $("btnClose").disabled = busy;
+
+  if (!bot) {
+    setText("price", "not running");
+    const banner = $("posBanner");
+    banner.className = "banner warn";
+    banner.textContent = service.last_start_error
+      ? "Could not start: " + service.last_start_error
+      : "The bot is stopped. Press Start to begin paper trading.";
+    renderLog(data.log || []);
+    return;
+  }
+
+  /* price & line */
+  setText("price", fmtPrice(bot.price) + " " + (bot.margin_asset || ""));
+  const eng = bot.engine || {};
+  setText("above", fmtPrice(eng.above));
+  setText("baseline", fmtPrice(eng.baseline));
+  setText("below", fmtPrice(eng.below));
+  setText("ticks", eng.ticks ?? 0);
+
+  const sideNames = { none: "flat", call: "LONG (call)", put: "SHORT (put)" };
+  const sideEl = $("side");
+  sideEl.textContent = sideNames[eng.side] || eng.side || "flat";
+  sideEl.classList.remove("pos", "neg", "flat");
+  sideEl.classList.add(eng.side === "call" ? "pos" : eng.side === "put" ? "neg" : "flat");
+
+  let lineNote = "";
+  if (eng.baseline === null || eng.baseline === undefined) {
+    lineNote = "Base Line is forming — it needs the first distinct price tick.";
+  } else if (eng.pending_entry) {
+    lineNote = `Armed for a ${eng.pending_entry.toUpperCase()} entry — waiting for the confirmation delay.`;
+  } else if (eng.pending_exit) {
+    lineNote = "Exit armed — waiting for the confirmation delay.";
+  } else if (eng.side === "none") {
+    lineNote = "Watching for a breakout beyond the upper or lower line.";
+  } else {
+    lineNote = "In a position — the Base Line trails and is the exit level.";
+  }
+  if (eng.flat_suppressed) lineNote += " Watermark frozen while a square-off settles.";
+  setText("lineNote", lineNote);
+
+  /* P&L */
+  setText("totalPnl", fmtMoney(bot.total_pnl, true), cls(bot.total_pnl));
+  setText("realised", fmtMoney(bot.realised_pnl, true), cls(bot.realised_pnl));
+  setText("unrealised", fmtMoney(bot.unrealised_pnl, true), cls(bot.unrealised_pnl));
+  setText("trades", bot.trades ?? 0);
+  setText("cycles", bot.cycles ?? 0);
+  setText("uptime", fmtUptime(bot.uptime_s));
+
+  /* position */
+  const pos = bot.position;
+  const banner = $("posBanner");
+  if (pos) {
+    banner.className = "banner ok";
+    banner.textContent = `${pos.side} ${pos.quantity} ${pos.symbol} open at ${fmtPrice(pos.entry_price)}`;
+  } else {
+    banner.className = "banner";
+    banner.textContent = "";
+  }
+  setText("posSide", pos ? pos.side : "flat", pos ? (pos.side === "LONG" ? "pos" : "neg") : "flat");
+  setText("posQty", pos ? String(pos.quantity) : "—");
+  setText("posEntry", pos ? fmtPrice(pos.entry_price) : "—");
+  setText("posMark", pos ? fmtPrice(pos.mark) : "—");
+  setText("posNotional", pos ? fmtMoney(pos.notional, false) : "—");
+  setText("posMargin", pos ? fmtMoney(pos.margin, false) : "—");
+
+  /* ladder */
+  const ladder = bot.ladder || {};
+  setText("ladderRung", ladder.rung === null || ladder.rung === undefined
+    ? "not started" : fmtMoney(ladder.rung, false));
+  setText("ladderStep", ladder.step ? fmtMoney(ladder.step, false) : "—");
+  let ladderState = "off";
+  if (ladder.enabled) {
+    ladderState = ladder.pending_restart ? "seeding a new line" : "armed";
+  }
+  setText("ladderState", ladderState);
+
+  const rung = Number(ladder.rung || 0);
+  const booked = Math.max(0, Number(bot.realised_pnl || 0));
+  const pct = rung > 0 ? Math.min(100, (booked / rung) * 100) : 0;
+  $("ladderFill").style.width = pct + "%";
+  $("ladderMark").style.left = "100%";
+  setText("ladderNote", rung > 0
+    ? `${fmtMoney(booked, false)} of ${fmtMoney(rung, false)} booked toward this rung.`
+    : "Booked profit counts toward the next rung.");
+
+  /* guards */
+  const guards = bot.guards || {};
+  const flags = [];
+  if (guards.outage) flags.push('<span class="flag bad">feed outage</span>');
+  if (guards.price_frozen) flags.push('<span class="flag bad">price frozen</span>');
+  if (guards.adverse_stop) flags.push('<span class="flag on">adverse stop</span>');
+  if (guards.entry_blocked_reason) {
+    flags.push(`<span class="flag on">entries blocked: ${guards.entry_blocked_reason}</span>`);
+  }
+  if (bot.halted) flags.push(`<span class="flag bad">halted: ${bot.halted}</span>`);
+  if (bot.last_error) flags.push(`<span class="flag bad">last error: ${bot.last_error}</span>`);
+  if (bot.last_action) flags.push(`<span class="flag">last: ${bot.last_action}</span>`);
+  if (!flags.length) flags.push('<span class="flag">all clear</span>');
+  $("flags").innerHTML = flags.join("");
+
+  setText("cfgLeverage", (bot.leverage ?? "—") + "x");
+  setText("cfgMarginMode", bot.margin_mode || "—");
+  setText("cfgMargin", fmtMoney(bot.margin_per_trade, false) + " " + (bot.margin_asset || ""));
+  setText("cfgPoll", (bot.poll_interval_s ?? "—") + "s");
+
+  renderLog(data.log || []);
+}
+
+/* --------------------------------------------------------------------- log */
+let lastLogSignature = "";
+function renderLog(entries) {
+  const box = $("log");
+  const signature = entries.length + "|" + (entries.length ? entries[entries.length - 1].time + entries[entries.length - 1].message : "");
+  if (signature === lastLogSignature) return;
+  lastLogSignature = signature;
+
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  box.innerHTML = entries.map((e) => {
+    const lv = String(e.level || "INFO");
+    const safe = (s) => String(s).replace(/[<>&]/g, (c) => (
+      { "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]
+    ));
+    return `<div class="row lv-${safe(lv)}">` +
+      `<span class="t">${safe(e.time)}</span>` +
+      `<span class="l">${safe(lv)}</span>` +
+      `<span class="m">${safe(e.message)}</span>` +
+      `</div>`;
+  }).join("") || '<div class="row"><span class="m" style="color:#4d5867">no log lines yet</span></div>';
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+/* ------------------------------------------------------------------ actions */
+async function act(action, body) {
+  if (busy) return;
+  busy = true;
+  document.querySelectorAll("header button").forEach((b) => (b.disabled = true));
+  try {
+    const response = await fetch("/api/" + action, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sharkbot": "1" },
+      body: JSON.stringify(body || {}),
+    });
+    const payload = await response.json().catch(() => ({ ok: false, message: "bad response" }));
+    if (!payload.ok) {
+      console.warn(action, payload.message);
+      alert("Could not " + action + ": " + (payload.message || "unknown error"));
+    }
+  } catch (err) {
+    alert("Request failed: " + err);
+  } finally {
+    busy = false;
+    await refresh();
+  }
+}
+
+$("btnStart").addEventListener("click", () => {
+  const live = confirm(
+    "Start in PAPER mode?\n\nOK = paper trading (no real orders).\n" +
+    "Cancel = ask for LIVE mode next."
+  );
+  if (live) {
+    act("start", { live: false });
+    return;
+  }
+  const reallyLive = confirm(
+    "Start in LIVE mode?\n\nThis sends REAL orders with real money."
+  );
+  if (reallyLive) act("start", { live: true });
+});
+$("btnStop").addEventListener("click", () => act("stop", {}));
+$("btnClose").addEventListener("click", () => {
+  if (confirm("Square off the open position now?")) act("square-off", {});
+});
+
+/* -------------------------------------------------------------------- poll */
+async function refresh() {
+  try {
+    const response = await fetch("/api/state", { cache: "no-store" });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    render(await response.json());
+  } catch (err) {
+    const banner = $("posBanner");
+    banner.className = "banner err";
+    banner.textContent = "Dashboard lost contact with the bot process (" + err + ").";
+  }
+}
+
+refresh();
+setInterval(refresh, 1500);
+</script>
+</body>
+</html>

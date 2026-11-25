@@ -3,6 +3,7 @@
     python -m sharkbot check       # verify config, contract rules and sizing
     python -m sharkbot run         # PAPER trading (default, no real orders)
     python -m sharkbot run --live  # real orders — only after a paper run looks sane
+    python -m sharkbot ui          # web dashboard at http://127.0.0.1:8777/
     python -m sharkbot status      # saved state + open position
     python -m sharkbot close-all   # square off everything (asks for confirmation)
 
@@ -289,6 +290,56 @@ def _build_guards(config: BotConfig):
     )
 
 
+# ----------------------------------------------------------------------- ui
+def cmd_ui(
+    config: BotConfig,
+    *,
+    host: str,
+    port: int,
+    autostart: bool,
+    live: bool,
+) -> int:
+    """Serve the dashboard and let it drive the bot."""
+    from .service import BotService, MemoryLogHandler
+    from .ui import UiServer
+
+    handler = MemoryLogHandler()
+    handler.setLevel(logging.DEBUG)
+    logging.getLogger().addHandler(handler)
+
+    service = BotService(
+        config,
+        builder=lambda want_live: build_clients(config, live=want_live),
+        guards_factory=lambda: _build_guards(config),
+        log_handler=handler,
+    )
+    try:
+        ui = UiServer(service, host=host, port=port, log_handler=handler)
+    except OSError as exc:
+        print(f"Could not listen on {host}:{port} — {exc}")
+        print("Another copy may already be running; try --port with a free port.")
+        return 1
+
+    print(f"Dashboard : {ui.url}")
+    print(f"Mode      : {'LIVE' if config.live else 'PAPER'} (the page can start either)")
+    print("Stop with Ctrl+C.")
+    if autostart:
+        result = service.start(live=live)
+        print(f"Autostart : {result.get('message')}")
+    else:
+        print("Autostart : off — press Start in the dashboard")
+
+    try:
+        ui.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting the dashboard down…")
+    finally:
+        service.stop()
+        ui.shutdown()
+        logging.getLogger().removeHandler(handler)
+    return 0
+
+
 # --------------------------------------------------------------------- main
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
@@ -310,6 +361,15 @@ def main(argv: list[str] | None = None) -> int:
     close_parser = sub.add_parser("close-all", help="square off open positions")
     close_parser.add_argument("-v", "--verbose", action="store_true")
 
+    ui_parser = sub.add_parser("ui", help="serve the web dashboard")
+    ui_parser.add_argument("--host", default="127.0.0.1", help="bind address (localhost only)")
+    ui_parser.add_argument("--port", type=int, default=8777, help="port to listen on")
+    ui_parser.add_argument("--live", action="store_true", help="start the bot in LIVE mode")
+    ui_parser.add_argument(
+        "--autostart", action="store_true", help="start the bot as soon as the server is up"
+    )
+    ui_parser.add_argument("-v", "--verbose", action="store_true")
+
     args = parser.parse_args(argv)
     command = args.command or "run"
     verbose = bool(getattr(args, "verbose", False))
@@ -330,6 +390,14 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_status(config)
         if command == "close-all":
             return cmd_close_all(config)
+        if command == "ui":
+            return cmd_ui(
+                config,
+                host=args.host,
+                port=args.port,
+                autostart=bool(getattr(args, "autostart", False)),
+                live=bool(getattr(args, "live", False)),
+            )
         if command == "run":
             cycles = 1 if getattr(args, "once", False) else getattr(args, "cycles", None)
             return cmd_run(config, cycles)

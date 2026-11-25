@@ -1,0 +1,373 @@
+"""UI + service tests: the dashboard must drive the bot safely.
+
+These run a real HTTP server on an ephemeral port and a real bot thread, but
+never touch the network — the broker and feed are fakes that cannot place an
+order.
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from sharkbot.broker import ContractRules
+from sharkbot.config import BotConfig
+from sharkbot.engine import EngineParams, SideMode
+from sharkbot.guards import AdverseStop, FeedWatchdog, GuardSet, OutageTracker, TargetLadder, TradingWindow
+from sharkbot.orchestrator import Orchestrator
+from sharkbot.paper import PaperBroker
+from sharkbot.service import BotService, MemoryLogHandler
+from sharkbot.ui import ACTION_HEADER, UiServer
+
+RULES = ContractRules(
+    symbol="SOLINR",
+    price_precision=0,
+    quantity_precision=2,
+    min_qty=0.01,
+    max_qty=1500.0,
+    min_notional=100.0,
+    max_leverage=100,
+    taker_fee_pct=0.1,
+)
+
+
+class FakeClient:
+    """A client that answers the two calls the feed and broker need."""
+
+    def __init__(self) -> None:
+        self.price = 1000.0
+        self.orders = []
+
+    def exchange_info(self, market=None):
+        return {"markets": ["INR"], "contracts": []}
+
+    def ticker(self, symbol):
+        # a slow, steady climb so the engine forms a line and can trade
+        self.price += 1.0
+        return {"c": str(self.price)}
+
+    def place_order(self, payload):
+        self.orders.append(payload)
+        return {"ok": True}
+
+
+def make_config(tmp: Path) -> BotConfig:
+    return BotConfig(
+        api_key="k",
+        api_secret="s",
+        symbol="SOLINR",
+        margin_asset="INR",
+        leverage=20,
+        margin_per_trade_inr=100.0,
+        fixed_quantity=1.0,
+        live=False,
+        state_file=tmp / "state.json",
+        log_file=tmp / "bot.log",
+        poll_interval_s=1.0,
+        engine=EngineParams(
+            offset_pct=0.005,
+            trail_pct=0.0,
+            bottom_trail_pct=0.0,
+            seed_ticks=1,
+            entry_zone_pct=0.0,
+            entry_zone_timeout_s=0.0,
+            entry_delay_s=0.0,
+            exit_delay_s=0.0,
+            side_mode=SideMode.BOTH,
+        ),
+    )
+
+
+def make_guards() -> GuardSet:
+    return GuardSet(
+        feed=FeedWatchdog(freeze_after_s=600.0),
+        outage=OutageTracker(gap_s=3.0, giveup_s=15.0),
+        adverse=AdverseStop(enabled=False),
+        ladder=TargetLadder(enabled=False),
+        window=TradingWindow(),
+    )
+
+
+def make_service(tmp: Path, handler: MemoryLogHandler | None = None) -> BotService:
+    config = make_config(tmp)
+    shared = FakeClient()
+
+    def builder(want_live: bool):
+        broker = PaperBroker(
+            shared,
+            symbol="SOLINR",
+            margin_asset="INR",
+            leverage=20,
+            margin_per_trade=100.0,
+            fixed_quantity=1.0,
+            rules=RULES,
+            starting_balance=10_000.0,
+        )
+        return shared, broker
+
+    return BotService(
+        config,
+        builder=builder,
+        guards_factory=make_guards,
+        log_handler=handler,
+    )
+
+
+class ServiceTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_start_runs_the_loop_and_stop_ends_it(self):
+        service = make_service(self.tmp)
+        self.addCleanup(service.stop)
+        self.assertFalse(service.running)
+
+        started = service.start(live=False)
+        self.assertTrue(started["ok"], started.get("message"))
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not service.running:
+            time.sleep(0.02)
+        self.assertTrue(service.running, "the loop thread did not start")
+
+        stopped = service.stop()
+        self.assertTrue(stopped["ok"], stopped.get("message"))
+        self.assertFalse(service.running)
+
+    def test_starting_twice_is_refused(self):
+        service = make_service(self.tmp)
+        self.addCleanup(service.stop)
+        self.assertTrue(service.start(live=False)["ok"])
+        time.sleep(0.15)
+        second = service.start(live=False)
+        self.assertFalse(second["ok"])
+        self.assertIn("already running", second["message"])
+
+    def test_snapshot_reports_the_bot_view(self):
+        service = make_service(self.tmp)
+        self.addCleanup(service.stop)
+        service.start(live=False)
+        time.sleep(0.3)
+        snapshot = service.snapshot()
+        self.assertTrue(snapshot["running"])
+        self.assertIn("config", snapshot)
+        self.assertIsNotNone(snapshot["bot"])
+        self.assertEqual(snapshot["bot"]["symbol"], "SOLINR")
+        self.assertEqual(snapshot["bot"]["leverage"], 20)
+        self.assertIn("engine", snapshot["bot"])
+
+    def test_snapshot_is_safe_before_the_bot_ever_starts(self):
+        service = make_service(self.tmp)
+        snapshot = service.snapshot()
+        self.assertFalse(snapshot["running"])
+        self.assertIsNone(snapshot["bot"])
+
+    def test_stop_when_idle_is_not_an_error(self):
+        service = make_service(self.tmp)
+        result = service.stop()
+        self.assertTrue(result["ok"])
+
+    def test_square_off_when_flat_reports_nothing_to_close(self):
+        service = make_service(self.tmp)
+        result = service.square_off()
+        self.assertTrue(result["ok"], result.get("message"))
+        self.assertIn("flat", result["message"].lower())
+
+    def test_a_builder_failure_is_reported_not_raised(self):
+        config = make_config(self.tmp)
+
+        def broken(_want_live):
+            raise RuntimeError("no exchange")
+
+        service = BotService(config, builder=broken, guards_factory=make_guards)
+        result = service.start(live=False)
+        self.assertFalse(result["ok"])
+        self.assertIn("no exchange", service.last_start_error)
+
+    def test_memory_log_handler_keeps_a_bounded_history(self):
+        handler = MemoryLogHandler(capacity=3)
+        import logging
+
+        logger = logging.getLogger("test.memory.handler")
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        try:
+            for index in range(5):
+                logger.info("line %d", index)
+        finally:
+            logger.removeHandler(handler)
+        entries = handler.entries()
+        self.assertEqual(len(entries), 3)
+        self.assertIn("line 4", entries[-1]["message"])
+        self.assertEqual(len(handler.entries(1)), 1)
+
+
+class UiServerTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.service = make_service(self.tmp)
+        self.addCleanup(self.service.stop)
+        self.ui = UiServer(self.service, host="127.0.0.1", port=0)
+        self.ui.start_background()
+        self.addCleanup(self.ui.shutdown)
+        self.base = f"http://127.0.0.1:{self.ui.port}"
+
+    def _get(self, path: str):
+        with urllib.request.urlopen(self.base + path, timeout=5) as response:
+            return response.status, response.read()
+
+    def _post(self, path: str, payload: dict, *, header: bool):
+        body = json.dumps(payload).encode()
+        request = urllib.request.Request(self.base + path, data=body, method="POST")
+        request.add_header("Content-Type", "application/json")
+        if header:
+            request.add_header(ACTION_HEADER, "1")
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    def test_page_is_served(self):
+        status, body = self._get("/")
+        self.assertEqual(status, 200)
+        text = body.decode()
+        self.assertIn("Index Cross", text)
+        self.assertIn("/api/state", text)
+
+    def test_state_endpoint_returns_json(self):
+        status, body = self._get("/api/state")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertIn("running", payload)
+        self.assertIn("config", payload)
+
+    def test_health_endpoint(self):
+        status, body = self._get("/api/health")
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["ok"])
+
+    def test_unknown_route_is_404(self):
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self._get("/api/nope")
+        self.assertEqual(caught.exception.code, 404)
+
+    def test_action_without_the_header_is_refused(self):
+        """A cross-site form post must not be able to start the bot."""
+        status, payload = self._post("/api/start", {"live": False}, header=False)
+        self.assertEqual(status, 403)
+        self.assertFalse(payload["ok"])
+        self.assertFalse(self.service.running)
+
+    def test_action_with_the_header_starts_and_stops(self):
+        status, payload = self._post("/api/start", {"live": False}, header=True)
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"], payload.get("message"))
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not self.service.running:
+            time.sleep(0.02)
+        self.assertTrue(self.service.running)
+
+        status, payload = self._post("/api/stop", {}, header=True)
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"], payload.get("message"))
+        self.assertFalse(self.service.running)
+
+    def test_unknown_action_is_reported(self):
+        status, payload = self._post("/api/explode", {}, header=True)
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["ok"])
+        self.assertIn("unknown action", payload["message"])
+
+    def test_square_off_action_is_accepted(self):
+        status, payload = self._post("/api/square-off", {}, header=True)
+        self.assertEqual(status, 200)
+        self.assertIn("flat", str(payload.get("message", "")).lower())
+
+
+class OrchestratorControlTests(unittest.TestCase):
+    """The UI drives these three hooks, so they get their own checks."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    def build(self):
+        config = make_config(self.tmp)
+        client = FakeClient()
+        broker = PaperBroker(
+            client,
+            symbol="SOLINR",
+            margin_asset="INR",
+            leverage=20,
+            margin_per_trade=100.0,
+            fixed_quantity=1.0,
+            rules=RULES,
+            starting_balance=10_000.0,
+        )
+        from sharkbot.state import StateStore
+
+        orchestrator = Orchestrator(
+            config,
+            client=client,
+            broker=broker,
+            feed=None,
+            engine=None,
+            guards=make_guards(),
+            store=StateStore(config.state_file),
+            sleep=lambda _s: None,
+            log=lambda _m: None,
+        )
+        return orchestrator, broker
+
+    def test_snapshot_is_readable_without_a_broker_call(self):
+        orchestrator, _ = self.build()
+        view = orchestrator.snapshot()
+        self.assertEqual(view["symbol"], "SOLINR")
+        self.assertIn("engine", view)
+        self.assertIn("guards", view)
+        self.assertIsNone(view["position"])
+
+    def test_request_stop_is_visible(self):
+        orchestrator, _ = self.build()
+        self.assertFalse(orchestrator.stop_requested)
+        orchestrator.request_stop()
+        self.assertTrue(orchestrator.stop_requested)
+        self.assertFalse(orchestrator.snapshot()["running"])
+
+    def test_square_off_is_queued_not_performed_on_the_ui_thread(self):
+        orchestrator, broker = self.build()
+        orchestrator.request_square_off()
+        # nothing has happened yet: the flag is picked up by the bot's own loop
+        self.assertIsNone(broker.open_position())
+
+    def test_position_view_computes_unrealised_pnl(self):
+        orchestrator, broker = self.build()
+        broker.open("LONG", 1000.0)
+        orchestrator._cache_position(broker.open_position())  # noqa: SLF001
+        orchestrator._mark(1010.0)  # noqa: SLF001
+        view = orchestrator.snapshot()["position"]
+        self.assertIsNotNone(view)
+        self.assertEqual(view["side"], "LONG")
+        self.assertAlmostEqual(view["unrealised_pnl"], 10.0, places=6)
+
+    def test_short_position_pnl_moves_the_other_way(self):
+        orchestrator, broker = self.build()
+        broker.open("SHORT", 1000.0)
+        orchestrator._cache_position(broker.open_position())  # noqa: SLF001
+        orchestrator._mark(990.0)  # noqa: SLF001
+        view = orchestrator.snapshot()["position"]
+        self.assertAlmostEqual(view["unrealised_pnl"], 10.0, places=6)
+
+
+if __name__ == "__main__":
+    unittest.main()

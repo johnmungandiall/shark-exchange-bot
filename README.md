@@ -78,6 +78,7 @@ LIVE=false
 python -m sharkbot check        # read-only pre-flight: rules, price, sizing, wallet
 python -m sharkbot run          # PAPER trading (no orders are sent)
 python -m sharkbot run --live   # REAL orders
+python -m sharkbot ui           # web dashboard at http://127.0.0.1:8777/
 python -m sharkbot status       # saved state + open position
 python -m sharkbot close-all    # square off (asks y/N)
 python -m unittest discover -s tests -t .   # the test suite
@@ -85,6 +86,35 @@ python -m unittest discover -s tests -t .   # the test suite
 
 Hold `Ctrl+C` once to stop: state is saved, the exit is graceful, and an open
 position is reported rather than silently abandoned.
+
+## 4a. Web dashboard
+
+```
+python -m sharkbot ui                      # open the page, press Start
+python -m sharkbot ui --autostart          # start trading as soon as it is up
+python -m sharkbot ui --port 9000          # another port
+python -m sharkbot ui --live --autostart   # LIVE mode (real orders)
+```
+
+Then open **http://127.0.0.1:8777/**. The page shows the live price, the
+Base Line with both breakout levels, the open position, realised/unrealised
+P&L, the target-ladder rung, guard flags and the activity log, refreshing every
+1.5 s. Buttons: **Start** (asks paper or live), **Stop**, **Square off**.
+
+How it is wired, and why it is safe:
+
+- The dashboard never calls the exchange for display. Every read comes from a
+  snapshot of the bot's own memory, so refreshing the page cannot race a trade,
+  and no API rate limit is consumed by the UI.
+- Start/stop/square-off are **queued onto the bot's own thread** and picked up
+  on the next tick. All order traffic stays on one thread.
+- The server binds to **127.0.0.1 only** — the process can place real orders, so
+  it is not reachable from your network.
+- Actions must carry an `X-Sharkbot: 1` header. A browser will not attach a
+  custom header to a cross-site form post, so another web page open in your
+  browser cannot start or stop the bot.
+
+Stopping the dashboard (Ctrl+C) stops the bot thread too and saves state.
 
 ## 5. Exchange facts this bot is built on
 

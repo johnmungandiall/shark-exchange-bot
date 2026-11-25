@@ -94,6 +94,16 @@ class Orchestrator:
         self._halted_reason: str | None = None
         self._mark_price: float | None = None
 
+        # --- cooperative control + telemetry (used by the web UI) ---------
+        self._stop_requested = False
+        self._force_square_off = False
+        self._cycles = 0
+        self.last_action: str | None = None
+        self.last_error: str | None = None
+        self.last_price: float | None = None
+        self.last_price_at: float | None = None
+        self._cached_position: dict[str, Any] | None = None
+
     # ------------------------------------------------------------------ boot
     def bootstrap(self) -> None:
         """Load the saved state and reconcile it with the live broker book."""
@@ -135,6 +145,7 @@ class Orchestrator:
                 self.engine.seed(position.entry_price, expected, position.entry_price)
             self.state.believed_open_side = expected.value
             self.state.believed_quantity = position.quantity
+            self._cache_position(position)
         self._save(force=True)
 
     def _apply_daily_reset(self) -> None:
@@ -160,12 +171,14 @@ class Orchestrator:
         )
         cycles = 0
         try:
-            while self._halted_reason is None:
+            while self._halted_reason is None and not self._stop_requested:
                 self.cycle()
                 cycles += 1
                 if max_cycles is not None and cycles >= max_cycles:
                     break
-                self.sleep(self.config.poll_interval_s)
+                self._sleep_interruptible(self.config.poll_interval_s)
+            if self._stop_requested:
+                LOGGER.warning("stop requested — leaving the loop")
         except KeyboardInterrupt:
             LOGGER.warning("interrupted — saving state and shutting down")
             print()
@@ -176,6 +189,21 @@ class Orchestrator:
         return 0
 
     def cycle(self) -> CycleResult:
+        """One iteration, with telemetry recorded for the UI."""
+        try:
+            result = self._cycle_inner()
+        except Exception as exc:  # noqa: BLE001 - surfaced in the UI, then re-raised
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            raise
+        self._cycles += 1
+        self.last_action = result.action
+        if result.error:
+            self.last_error = result.error
+        elif result.action:
+            self.last_error = None
+        return result
+
+    def _cycle_inner(self) -> CycleResult:
         """One iteration: read, reconcile, guard, decide, act."""
         now = self.clock()
         tick = self.feed.read()
@@ -193,7 +221,16 @@ class Orchestrator:
 
         price = tick.price
         now = tick.at
+        self.last_price = price
+        self.last_price_at = now
         self._mark(price)
+
+        if self._force_square_off:
+            self._force_square_off = False
+            LOGGER.warning("square-off requested from the dashboard")
+            action = self._close_position("manual square-off", price=price)
+            self.engine.reset()
+            return CycleResult(tick=tick, decision=Decision.NONE, action=action)
 
         if self.guards.outage.observe_tick(now):
             self._reconcile()
@@ -276,6 +313,7 @@ class Orchestrator:
                 Side.CALL.value if side == "LONG" else Side.PUT.value
             )
             self.state.believed_quantity = position.quantity
+            self._cache_position(position)
             self.log(
                 f"ENTER {side} {position.quantity} {self.config.symbol} @ {price} "
                 f"(margin {position.margin:.2f} {self.config.margin_asset})"
@@ -324,6 +362,7 @@ class Orchestrator:
         self.engine.set_flat_suppressed(False)
         self.state.believed_open_side = None
         self.state.believed_quantity = None
+        self._cache_position(None)
         self._record_result(position, price, reason)
         return f"closed ({reason})"
 
@@ -437,6 +476,7 @@ class Orchestrator:
             side = Side.CALL if position.side == "LONG" else Side.PUT
             self.engine.reset()
             self.engine.seed(position.entry_price, side, position.entry_price)
+            self._cache_position(position)
         self._save(force=True)
 
     # -------------------------------------------------------------- helpers
@@ -502,4 +542,107 @@ class Orchestrator:
             "ladder_rung": self.guards.ladder.rung,
             "halted": self._halted_reason,
             "engine": self.engine.describe(),
+        }
+
+    # ------------------------------------------------------- UI control API
+    def request_stop(self) -> None:
+        """Ask the loop to finish the current cycle and exit (thread-safe)."""
+        self._stop_requested = True
+
+    def request_square_off(self) -> None:
+        """Queue a square-off on the bot's own thread (never on the UI's)."""
+        self._force_square_off = True
+
+    @property
+    def stop_requested(self) -> bool:
+        return self._stop_requested
+
+    def _sleep_interruptible(self, seconds: float) -> None:
+        """Sleep between cycles, but wake the moment a stop is requested."""
+        deadline = time.monotonic() + max(0.0, seconds)
+        while not self._stop_requested:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self.sleep(min(0.1, remaining))
+
+    def _cache_position(self, position: Position | None) -> None:
+        """Remember the last known position so the UI needs no broker call."""
+        if position is None:
+            self._cached_position = None
+            return
+        self._cached_position = {
+            "symbol": position.symbol,
+            "side": position.side,
+            "quantity": position.quantity,
+            "entry_price": position.entry_price,
+            "margin": round(position.margin, 2),
+        }
+
+    def _position_view(self) -> dict[str, Any] | None:
+        cached = self._cached_position
+        if cached is None:
+            return None
+        view = dict(cached)
+        view["notional"] = round(cached["quantity"] * cached["entry_price"], 2)
+        view["mark"] = self._mark_price
+        view["unrealised_pnl"] = None
+        if (
+            self._mark_price
+            and cached["entry_price"] > 0
+            and math.isfinite(cached["entry_price"])
+        ):
+            notional = cached["quantity"] * cached["entry_price"]
+            move = (self._mark_price - cached["entry_price"]) / cached["entry_price"]
+            if cached["side"] != "LONG":
+                move = -move
+            view["unrealised_pnl"] = round(move * notional, 2)
+        return view
+
+    def snapshot(self) -> dict[str, Any]:
+        """A complete, side-effect-free view for the dashboard.
+
+        It reads only cached values: no network call is made from the UI thread,
+        so polling the page can never race the trading loop.
+        """
+        position = self._position_view()
+        unrealised = None if position is None else position.get("unrealised_pnl")
+        total = self.realised_pnl + (unrealised or 0.0)
+        return {
+            "mode": "LIVE" if self.live else "PAPER",
+            "running": not self._stop_requested,
+            "symbol": self.config.symbol,
+            "margin_asset": self.config.margin_asset,
+            "leverage": self.config.leverage,
+            "margin_mode": self.config.margin_mode,
+            "margin_per_trade": self.config.margin_per_trade_inr,
+            "poll_interval_s": self.config.poll_interval_s,
+            "price": self._mark_price,
+            "price_at": self.last_price_at,
+            "engine": self.engine.describe(),
+            "position": position,
+            "realised_pnl": round(self.realised_pnl, 2),
+            "unrealised_pnl": unrealised,
+            "total_pnl": round(total, 2),
+            "trades": self.trades,
+            "cycles": self._cycles,
+            "ladder": {
+                "enabled": self.guards.ladder.enabled,
+                "rung": self.guards.ladder.rung,
+                "step": self.guards.ladder.step,
+                "pending_restart": self._pending_restart,
+            },
+            "guards": {
+                "price_frozen": self.guards.feed.fired,
+                "outage": self.guards.outage.in_outage,
+                "adverse_stop": self.guards.adverse.enabled,
+                "entry_blocked_reason": self.guards.blocked_entry_reason(
+                    self._clock_text(self.clock())
+                ),
+            },
+            "halted": self._halted_reason,
+            "last_action": self.last_action,
+            "last_error": self.last_error,
+            "started_at": self._started_at,
+            "uptime_s": round(self.clock() - self._started_at, 1),
         }

@@ -1,0 +1,230 @@
+"""Threaded bot service that the web dashboard controls.
+
+The dashboard must never touch the exchange directly.  Everything goes through
+one of two paths:
+
+* a **queued request** (start/stop/square-off) picked up by the bot's own loop,
+  so all order traffic happens on a single thread;
+* a **cached snapshot** for display, so polling the page performs no I/O.
+
+That split is what makes the UI safe to hammer with refreshes while a position
+is live.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections import deque
+from typing import Any, Callable
+
+from .config import BotConfig
+from .feed import PriceFeed
+from .orchestrator import Orchestrator
+
+LOGGER = logging.getLogger("sharkbot.service")
+
+
+class MemoryLogHandler(logging.Handler):
+    """Keeps the most recent log lines so the dashboard can show them."""
+
+    def __init__(self, capacity: int = 300) -> None:
+        super().__init__()
+        self._records: deque[dict[str, str]] = deque(maxlen=capacity)
+        self._lock = threading.Lock()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            entry = {
+                "time": time.strftime("%H:%M:%S", time.localtime(record.created)),
+                "level": record.levelname,
+                "logger": record.name.replace("sharkbot.", ""),
+                "message": record.getMessage(),
+            }
+        except Exception:  # noqa: BLE001 - logging must never raise
+            return
+        with self._lock:
+            self._records.append(entry)
+
+    def entries(self, limit: int | None = None) -> list[dict[str, str]]:
+        with self._lock:
+            items = list(self._records)
+        if limit is None or limit >= len(items):
+            return items
+        return items[-limit:]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._records.clear()
+
+
+class BotService:
+    """Owns the bot thread and exposes start / stop / square-off."""
+
+    def __init__(
+        self,
+        config: BotConfig,
+        *,
+        builder: Callable[[bool], tuple[Any, Any]],
+        guards_factory: Callable[[], Any],
+        log_handler: MemoryLogHandler | None = None,
+        clock: Callable[[], float] = time.time,
+        join_timeout: float = 15.0,
+    ) -> None:
+        self.config = config
+        self._builder = builder
+        self._guards_factory = guards_factory
+        self.log_handler = log_handler
+        self._clock = clock
+        self._join_timeout = join_timeout
+
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._orchestrator: Orchestrator | None = None
+        self.started_at: float | None = None
+        self.started_live = False
+        self.last_error: str | None = None
+        self.last_start_error: str | None = None
+        self.start_count = 0
+
+    # ------------------------------------------------------------- lifecycle
+    @property
+    def running(self) -> bool:
+        thread = self._thread
+        return thread is not None and thread.is_alive()
+
+    @property
+    def orchestrator(self) -> Orchestrator | None:
+        return self._orchestrator
+
+    def start(self, *, live: bool | None = None) -> dict[str, Any]:
+        """Start the bot loop in a background thread."""
+        want_live = self.config.live if live is None else bool(live)
+        with self._lock:
+            if self.running:
+                return {"ok": False, "message": "the bot is already running"}
+            self.last_error = None
+            self.last_start_error = None
+            try:
+                client, broker = self._builder(want_live)
+                feed = PriceFeed(client, self.config.symbol, clock=self._clock)
+                orchestrator = Orchestrator(
+                    self.config,
+                    client=client,
+                    broker=broker,
+                    feed=feed,
+                    guards=self._guards_factory(),
+                    clock=self._clock,
+                )
+            except Exception as exc:  # noqa: BLE001 - reported to the dashboard
+                self.last_start_error = f"{type(exc).__name__}: {exc}"
+                LOGGER.error("could not start the bot: %s", exc)
+                return {"ok": False, "message": self.last_start_error}
+
+            self._orchestrator = orchestrator
+            self.started_at = self._clock()
+            self.started_live = want_live
+            self.start_count += 1
+            thread = threading.Thread(
+                target=self._run_loop,
+                args=(orchestrator,),
+                name="sharkbot-loop",
+                daemon=True,
+            )
+            self._thread = thread
+            thread.start()
+
+        mode = "LIVE" if want_live else "PAPER"
+        LOGGER.info("bot started in %s mode from the dashboard", mode)
+        return {"ok": True, "message": f"started in {mode} mode"}
+
+    def _run_loop(self, orchestrator: Orchestrator) -> None:
+        try:
+            orchestrator.run()
+        except Exception as exc:  # noqa: BLE001 - a crash must be visible, not silent
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            LOGGER.exception("the bot loop stopped with an error")
+        finally:
+            LOGGER.info("bot loop finished")
+
+    def stop(self) -> dict[str, Any]:
+        """Ask the loop to stop and wait for it to unwind."""
+        orchestrator = self._orchestrator
+        thread = self._thread
+        if orchestrator is None or thread is None:
+            return {"ok": True, "message": "the bot is not running"}
+        if not thread.is_alive():
+            return {"ok": True, "message": "the bot is not running"}
+        orchestrator.request_stop()
+        thread.join(self._join_timeout)
+        if thread.is_alive():
+            LOGGER.error("the bot did not stop within %.0fs", self._join_timeout)
+            return {
+                "ok": False,
+                "message": (
+                    f"stop requested, but the loop is still finishing after "
+                    f"{self._join_timeout:.0f}s — check the log"
+                ),
+            }
+        LOGGER.info("bot stopped from the dashboard")
+        return {"ok": True, "message": "stopped"}
+
+    def square_off(self) -> dict[str, Any]:
+        """Square off the open position."""
+        orchestrator = self._orchestrator
+        if self.running and orchestrator is not None:
+            orchestrator.request_square_off()
+            return {
+                "ok": True,
+                "queued": True,
+                "message": "square-off queued — it runs on the next price tick",
+            }
+        # Not running: no loop thread exists, so it is safe to act directly.
+        try:
+            _client, broker = self._builder(self.started_live or self.config.live)
+            position = broker.open_position()
+            if position is None:
+                return {"ok": True, "message": "already flat — nothing to close"}
+            settled = broker.close("manual square-off from the dashboard")
+        except Exception as exc:  # noqa: BLE001 - reported to the dashboard
+            LOGGER.error("square-off failed: %s", exc)
+            return {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
+        return {
+            "ok": bool(settled),
+            "message": "position closed" if settled else "close did not settle",
+        }
+
+    # ---------------------------------------------------------------- views
+    def snapshot(self, *, log_limit: int = 80) -> dict[str, Any]:
+        orchestrator = self._orchestrator
+        payload: dict[str, Any] = {
+            "server_time": self._clock(),
+            "running": self.running,
+            "config": {
+                "symbol": self.config.symbol,
+                "margin_asset": self.config.margin_asset,
+                "leverage": self.config.leverage,
+                "margin_mode": self.config.margin_mode,
+                "margin_per_trade": self.config.margin_per_trade_inr,
+                "api_base": self.config.api_base,
+            },
+            "service": {
+                "started_at": self.started_at,
+                "started_live": self.started_live,
+                "start_count": self.start_count,
+                "last_error": self.last_error,
+                "last_start_error": self.last_start_error,
+                "uptime_s": (
+                    None
+                    if self.started_at is None
+                    else round(self._clock() - self.started_at, 1)
+                ),
+            },
+            "log": self.log_handler.entries(log_limit) if self.log_handler else [],
+        }
+        if orchestrator is not None:
+            payload["bot"] = orchestrator.snapshot()
+        else:
+            payload["bot"] = None
+        return payload
