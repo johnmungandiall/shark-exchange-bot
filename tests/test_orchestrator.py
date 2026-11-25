@@ -330,6 +330,53 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(result.action, "entered-long")
         self.assertIsNotNone(broker.open_position())
 
+    def test_ladder_trigger_counts_unrealised_pnl(self):
+        """A target must fire on unrealised PnL alone (realised can still be 0)."""
+        ladder = TargetLadder(
+            enabled=True, step=1.0, max_gap_enabled=False, seed_ticks=1
+        )
+        bot, feed, clock, broker, _ = build(self.tmp, ladder=ladder)
+        bot.bootstrap()
+        feed.push(1000.0)
+        bot.cycle()  # baseline forms
+        feed.push(1001.0)
+        clock.advance(1)
+        bot.cycle()  # enter LONG
+        self.assertIsNotNone(broker.open_position())
+        # Realised is still 0; only the open position's unrealised profit moves.
+        self.assertEqual(bot.realised_pnl, 0.0)
+        feed.push(1010.0)
+        clock.advance(1)
+        result = bot.cycle()
+        self.assertEqual(result.action, "ladder-restart")
+        self.assertIsNone(broker.open_position())
+
+    def test_ladder_trigger_counts_unrealised_even_when_realised_negative(self):
+        """With a realised loss, the rung is re-anchored and the trigger still
+        counts the open position's unrealised profit toward it."""
+        ladder = TargetLadder(
+            enabled=True, step=30.0, max_gap_enabled=True, max_gap=30.0,
+            seed_ticks=1,
+        )
+        bot, feed, clock, broker, _ = build(self.tmp, ladder=ladder)
+        bot.bootstrap()
+        # Simulate an account already deep in loss (the deadlock case).
+        bot.realised_pnl = -2500.0
+        feed.push(1000.0)
+        bot.cycle()  # baseline forms
+        feed.push(1001.0)
+        clock.advance(1)
+        bot.cycle()  # enter LONG
+        self.assertIsNotNone(broker.open_position())
+        self.assertEqual(bot.realised_pnl, -2500.0)
+        # rung re-anchors to -2500 + 30 = -2470; the open position's
+        # unrealised profit is what must cross it.
+        feed.push(1040.0)  # ~39.6 INR unrealised profit on qty 1.0
+        clock.advance(1)
+        result = bot.cycle()
+        self.assertEqual(result.action, "ladder-restart")
+        self.assertIsNone(broker.open_position())
+
     def test_state_survives_a_restart(self):
         bot, feed, clock, broker, _ = build(self.tmp)
         bot.bootstrap()

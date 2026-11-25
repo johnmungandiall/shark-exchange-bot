@@ -182,6 +182,22 @@ class TargetLadderTests(unittest.TestCase):
         self.assertTrue(ladder.note_seed_tick())
         self.assertFalse(ladder.pending_restart)
 
+    def test_rung_is_reanchored_when_unreachable(self):
+        # account went deep negative after the rung was set: the rung must be
+        # pulled down to pnl + step so the ladder can fire again
+        ladder = TargetLadder(enabled=True, step=200.0)
+        ladder.ensure_started(0.0)          # rung = 200
+        self.assertEqual(ladder.rung, 200.0)
+        ladder.ensure_started(-2506.0)     # deep loss -> re-anchor
+        self.assertEqual(ladder.rung, -2306.0)
+        self.assertTrue(ladder.reached(-2306.0))
+        self.assertFalse(ladder.reached(-2400.0))
+
+    def test_rung_is_not_pulled_up_when_pnl_rises(self):
+        ladder = TargetLadder(enabled=True, step=200.0)
+        ladder.ensure_started(0.0)          # rung = 200
+        self.assertEqual(ladder.ensure_started(500.0), 200.0)  # never lifted
+
     def test_disabled_ladder_does_nothing(self):
         ladder = TargetLadder(enabled=False, step=200.0)
         self.assertIsNone(ladder.ensure_started(0.0))

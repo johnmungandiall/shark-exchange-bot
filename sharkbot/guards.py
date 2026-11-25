@@ -215,6 +215,17 @@ class TargetLadder:
             return None
         if self.rung is None:
             self.rung = float(self.step)
+        # A rung that sits unreachably high (the account went deep negative, or
+        # the step was lowered after the rung was set) must be re-anchored to
+        # ``pnl + step``, otherwise ``reached()`` can never be true and the
+        # ladder deadlocks -- it never fires, so the rung is never re-based.
+        if _readable(pnl):
+            floor = float(pnl) + self.step
+            if self.rung > floor:
+                LOGGER.info(
+                    "ladder rung re-anchored to pnl+%.0f (was %.0f)", self.step, self.rung
+                )
+                self.rung = floor
         return self.rung
 
     def reached(self, pnl: float | None) -> bool:
