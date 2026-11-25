@@ -59,6 +59,28 @@
   .chip.stopped { background: #2c2c2c; color: var(--muted); border-color: #3a3a3a; }
   .spacer { flex: 1; }
 
+  .modeToggle {
+    display: inline-flex;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .modeToggle button {
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    color: var(--muted);
+    padding: 7px 14px;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: .5px;
+    text-transform: uppercase;
+  }
+  .modeToggle button:hover:not(:disabled) { background: #161c26; }
+  .modeToggle button.active { background: #1f3a5f; color: var(--blue); }
+  .modeToggle button.active.live { background: #4a1d1d; color: var(--red); }
+  .modeToggle button:disabled { opacity: .45; cursor: not-allowed; }
+
   button {
     font: inherit;
     font-weight: 600;
@@ -290,9 +312,13 @@
   <span id="runChip" class="chip stopped">stopped</span>
   <span id="symbolChip" class="chip" style="color:var(--muted)">SOLINR</span>
   <span class="spacer"></span>
-  <button id="btnStart" class="primary">Start (paper)</button>
-  <button id="btnStop" disabled>Stop</button>
-  <button id="btnClose" class="danger" disabled>Square off</button>
+  <div class="modeToggle" id="modeToggle" role="group" aria-label="Trading mode">
+    <button type="button" id="btnModePaper" class="active">Paper</button>
+    <button type="button" id="btnModeLive">Live</button>
+  </div>
+  <button type="button" id="btnStart" class="primary">Start (paper)</button>
+  <button type="button" id="btnStop" disabled>Stop</button>
+  <button type="button" id="btnClose" class="danger" disabled>Square off</button>
 </header>
 
 <div id="warnBanner" class="banner err"
@@ -393,6 +419,16 @@
     </p>
   </section>
 
+  <section>
+    <h2>Target ladder</h2>
+    <div id="ladderFields"></div>
+    <button id="btnApplyLadderSettings" class="primary" style="width:100%">Apply ladder settings</button>
+    <p class="note" id="ladderNote">
+      Books profit at each rung (realised + unrealised) and restarts one step
+      higher. Max gap caps how far the next rung may sit above money in hand.
+    </p>
+  </section>
+
   <section class="wide">
     <h2>Recent orders — as the exchange recorded them</h2>
     <p class="note" id="ordersNote" style="margin:0 0 10px">loading…</p>
@@ -428,6 +464,8 @@
 
 const $ = (id) => document.getElementById(id);
 let busy = false;
+let selectedMode = "paper";
+let modeSyncedFromServer = false;
 
 /* ---------------------------------------------------------------- helpers */
 function fmtPrice(value) {
@@ -535,10 +573,21 @@ function render(data) {
   $("btnStart").disabled = running || busy;
   $("btnStop").disabled = !running || busy;
   $("btnClose").disabled = busy;
+  $("btnModePaper").disabled = running || busy;
+  $("btnModeLive").disabled = running || busy;
   $("btnApplyParams").disabled = busy;
+  $("btnApplyLadderSettings").disabled = busy;
   renderParams(data);
   renderOrderSettings(data);
+  renderLadderSettings(data);
   renderOrders(data);
+
+  /* restore the last-used mode on a fresh page load — only until the user
+     overrides it; afterwards the user's own choice wins */
+  if (!modeSyncedFromServer && typeof service.started_live === "boolean") {
+    setMode(service.started_live ? "live" : "paper");
+    modeSyncedFromServer = true;
+  }
 
   if (!bot) {
     setText("price", "not running");
@@ -546,7 +595,7 @@ function render(data) {
     banner.className = "banner warn";
     banner.textContent = service.last_start_error
       ? "Could not start: " + service.last_start_error
-      : "The bot is stopped. Press Start to begin paper trading.";
+      : "The bot is stopped. Press Start to begin " + selectedMode + " trading.";
     renderLog(data.log || []);
     $("warnBanner").style.display = "none";
     return;
@@ -916,19 +965,27 @@ async function act(action, body) {
   }
 }
 
+function setMode(mode) {
+  modeSyncedFromServer = true;
+  selectedMode = mode === "live" ? "live" : "paper";
+  $("btnModePaper").classList.toggle("active", selectedMode === "paper");
+  $("btnModeLive").classList.toggle("active", selectedMode === "live");
+  $("btnModeLive").classList.toggle("live", selectedMode === "live");
+  $("btnStart").textContent = selectedMode === "live" ? "Start (live)" : "Start (paper)";
+}
+$("btnModePaper").addEventListener("click", () => {
+  if (document.body.dataset.running === "1") return;
+  setMode("paper");
+});
+$("btnModeLive").addEventListener("click", () => {
+  if (document.body.dataset.running === "1") return;
+  setMode("live");
+});
 $("btnStart").addEventListener("click", () => {
-  const live = confirm(
-    "Start in PAPER mode?\n\nOK = paper trading (no real orders).\n" +
-    "Cancel = ask for LIVE mode next."
-  );
-  if (live) {
-    act("start", { live: false });
-    return;
+  if (selectedMode === "live") {
+    if (!confirm("Start in LIVE mode?\n\nThis sends REAL orders with real money. Continue?")) return;
   }
-  const reallyLive = confirm(
-    "Start in LIVE mode?\n\nThis sends REAL orders with real money."
-  );
-  if (reallyLive) act("start", { live: true });
+  act("start", { live: selectedMode === "live" });
 });
 $("btnStop").addEventListener("click", () => act("stop", {}));
 $("btnClose").addEventListener("click", () => {
@@ -1067,6 +1124,78 @@ $("btnApplyOrderSettings").addEventListener("click", () => {
     return;
   }
   act("order-settings", body);
+});
+
+/* ------------------------------------------------------- ladder settings */
+const LADDER_SPECS = [
+  { name: "enabled", label: "Target ladder", unit: "", min: null, max: null, step: null, kind: "select",
+    help: "On = book profit at each rung and restart one step higher." },
+  { name: "step", label: "Step (target)", unit: "INR", min: 1, max: 1e9, step: 1, kind: "number",
+    help: "Each rung = money in hand + step." },
+  { name: "max_gap_enabled", label: "Max gap", unit: "", min: null, max: null, step: null, kind: "select",
+    help: "On = cap how far the next rung may sit above money in hand." },
+  { name: "max_gap", label: "Max gap value", unit: "INR", min: 0.01, max: 1e9, step: 1, kind: "number",
+    help: "Rung is pulled down to money in hand + max gap, never up." },
+  { name: "seed_ticks", label: "Seed ticks", unit: "ticks", min: 1, max: 1000, step: 1, kind: "number",
+    help: "Distinct ticks after a rung before a new line may form." },
+];
+let ladderBuilt = false;
+
+function renderLadderSettings(data) {
+  const values = data.ladder_settings || {};
+  const box = $("ladderFields");
+  if (!ladderBuilt && LADDER_SPECS.length) {
+    box.innerHTML = LADDER_SPECS.map((spec) => {
+      let control;
+      if (spec.kind === "select") {
+        control = `<select id="l_${spec.name}">` +
+          `<option value="true">ON</option><option value="false">OFF</option></select>`;
+      } else {
+        control = `<input type="number" id="l_${spec.name}" ` +
+          `step="${spec.step}" min="${spec.min}" max="${spec.max}" ` +
+          `inputmode="decimal" autocomplete="off">`;
+      }
+      return `<label class="pfield">` +
+        `<span class="plabel">${escapeHtml(spec.label)} <em>(${escapeHtml(spec.unit)})</em></span>` +
+        control +
+        `<span class="phelp">${escapeHtml(spec.help)}</span>` +
+        `</label>`;
+    }).join("");
+    ladderBuilt = true;
+  }
+  LADDER_SPECS.forEach((spec) => {
+    const el = $("l_" + spec.name);
+    if (!el) return;
+    if (document.activeElement !== el) {
+      const value = values[spec.name];
+      if (spec.kind === "select") {
+        el.value = value ? "true" : "false";
+      } else {
+        el.value = (value === null || value === undefined) ? "" : value;
+      }
+    }
+  });
+}
+
+$("btnApplyLadderSettings").addEventListener("click", () => {
+  if (busy) return;
+  const body = {};
+  let missing = null;
+  LADDER_SPECS.forEach((spec) => {
+    const el = $("l_" + spec.name);
+    if (spec.kind === "select") {
+      body[spec.name] = el ? el.value : "";
+      return;
+    }
+    const raw = el ? el.value.trim() : "";
+    if (raw === "") { missing = spec.label; return; }
+    body[spec.name] = raw;
+  });
+  if (missing) {
+    alert("Please fill in " + missing + ".");
+    return;
+  }
+  act("ladder-settings", body);
 });
 
 /* -------------------------------------------------------------------- poll */

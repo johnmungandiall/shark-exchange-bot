@@ -277,6 +277,47 @@ class ServiceTests(unittest.TestCase):
         self.assertAlmostEqual(order["margin_per_trade_inr"], 250.0)
         self.assertAlmostEqual(order["fixed_quantity"], 0.5)
 
+    def test_update_ladder_settings_applies_and_persists(self):
+        service = make_service(self.tmp)
+        result = service.update_ladder_settings(
+            {
+                "enabled": True,
+                "step": 250.0,
+                "max_gap_enabled": False,
+                "max_gap": 500.0,
+                "seed_ticks": 5,
+            }
+        )
+        self.assertTrue(result["ok"], result.get("message"))
+        self.assertTrue(service.config.ladder_enabled)
+        self.assertEqual(service.config.ladder_step, 250.0)
+        self.assertFalse(service.config.ladder_max_gap_enabled)
+        self.assertEqual(service.config.ladder_max_gap, 500.0)
+        self.assertEqual(service.config.ladder_seed_ticks, 5)
+        self.assertEqual(service.snapshot()["ladder_settings"]["step"], 250.0)
+        from sharkbot.state import StateStore
+
+        saved = StateStore(service.config.state_file).load().ladder_params
+        self.assertIsNotNone(saved)
+        self.assertEqual(saved["step"], 250.0)
+
+    def test_update_ladder_settings_rejects_bad_values(self):
+        service = make_service(self.tmp)
+        good = {"enabled": True, "step": 200.0, "max_gap_enabled": True,
+                "max_gap": 400.0, "seed_ticks": 3}
+        self.assertFalse(service.update_ladder_settings({**good, "step": 0})["ok"])
+        self.assertFalse(
+            service.update_ladder_settings({**good, "seed_ticks": 0})["ok"]
+        )
+        self.assertFalse(
+            service.update_ladder_settings({**good, "max_gap": -1})["ok"]
+        )
+        self.assertFalse(
+            service.update_ladder_settings({**good, "enabled": "maybe"})["ok"]
+        )
+        self.assertFalse(service.update_ladder_settings({"step": 200.0})["ok"])
+        self.assertEqual(service.config.ladder_step, 200.0)
+
     def test_memory_log_handler_keeps_a_bounded_history(self):
         handler = MemoryLogHandler(capacity=3)
         import logging
@@ -385,6 +426,22 @@ class UiServerTests(unittest.TestCase):
         status, payload = self._post("/api/order-settings", body, header=False)
         self.assertEqual(status, 403)
         self.assertFalse(payload["ok"])
+
+    def test_ladder_settings_endpoint_requires_the_header(self):
+        body = {"enabled": True, "step": 200.0, "max_gap_enabled": True,
+                "max_gap": 400.0, "seed_ticks": 3}
+        status, payload = self._post("/api/ladder-settings", body, header=False)
+        self.assertEqual(status, 403)
+        self.assertFalse(payload["ok"])
+
+    def test_ladder_settings_endpoint_updates(self):
+        body = {"enabled": True, "step": 250.0, "max_gap_enabled": True,
+                "max_gap": 500.0, "seed_ticks": 3}
+        status, payload = self._post("/api/ladder-settings", body, header=True)
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"], payload.get("message"))
+        self.assertEqual(payload["ladder_settings"]["step"], 250.0)
+        self.assertEqual(self.service.config.ladder_step, 250.0)
 
     def test_order_settings_endpoint_updates(self):
         body = {"leverage": 30, "margin_mode": "ISOLATED",

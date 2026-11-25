@@ -117,6 +117,13 @@ class UiServer:
                 else body
             )
             return self.service.update_order_settings(values)
+        if name == "ladder-settings":
+            values = (
+                body.get("ladder_settings")
+                if isinstance(body.get("ladder_settings"), dict)
+                else body
+            )
+            return self.service.update_ladder_settings(values)
         return {"ok": False, "message": f"unknown action {name!r}"}
 
     def read_page(self) -> bytes:

@@ -23,6 +23,11 @@ from .config import BotConfig
 from .feed import PriceFeed
 from .orchestrator import Orchestrator
 from .ordersettings import apply_to_config, order_settings_view, validate_order_updates
+from .laddersettings import (
+    apply_to_config as apply_ladder_to_config,
+    ladder_settings_view,
+    validate_ladder_updates,
+)
 from .state import StateStore
 from .tunables import apply_tunables, params_dict, tunables_view
 
@@ -135,6 +140,16 @@ class BotService:
                 except (ValueError, TypeError):
                     LOGGER.warning(
                         "saved order settings are unusable — keeping env defaults"
+                    )
+            saved_ladder = StateStore(self.config.state_file).load().ladder_params
+            if saved_ladder:
+                try:
+                    apply_ladder_to_config(
+                        self.config, validate_ladder_updates(saved_ladder)
+                    )
+                except (ValueError, TypeError):
+                    LOGGER.warning(
+                        "saved ladder settings are unusable — keeping env defaults"
                     )
             try:
                 client, broker = self._builder(want_live)
@@ -304,6 +319,41 @@ class BotService:
             message += f"; {note}"
         return {"ok": True, "message": message, "order_settings": values}
 
+    def update_ladder_settings(self, updates: object) -> dict[str, Any]:
+        """Validate, apply to config/live ladder and persist ladder settings."""
+        try:
+            values = validate_ladder_updates(updates)
+        except (ValueError, TypeError) as exc:
+            return {"ok": False, "message": str(exc)}
+
+        apply_ladder_to_config(self.config, values)
+
+        # a live round may only be capped by a fresh ladder: nudge the guard too
+        orchestrator = self._orchestrator
+        if self.running and orchestrator is not None:
+            guards = getattr(orchestrator, "guards", None)
+            ladder = getattr(guards, "ladder", None)
+            if ladder is not None:
+                ladder.enabled = values["enabled"]
+                ladder.step = values["step"]
+                ladder.max_gap_enabled = values["max_gap_enabled"]
+                ladder.max_gap = values["max_gap"]
+                ladder.seed_ticks = values["seed_ticks"]
+
+        store = StateStore(self.config.state_file)
+        state = store.load()
+        state.ladder_params = values
+        try:
+            store.save(state)
+        except OSError as exc:
+            return {"ok": False, "message": f"could not save the ladder settings: {exc}"}
+        LOGGER.info("ladder settings updated: %s", values)
+        return {
+            "ok": True,
+            "message": "applied — the ladder uses them from the next rung",
+            "ladder_settings": values,
+        }
+
     # ------------------------------------------------------------- orders
     def start_orders_refresh(self) -> None:
         """Begin polling the exchange's order history in the background."""
@@ -386,6 +436,7 @@ class BotService:
                 "api_base": self.config.api_base,
             },
             "order_settings": order_settings_view(self.config),
+            "ladder_settings": ladder_settings_view(self.config),
             "service": {
                 "started_at": self.started_at,
                 "started_live": self.started_live,
