@@ -30,7 +30,13 @@ from .engine import Decision, IndexCrossEngine, Side
 from .feed import PriceFeed, Tick
 from .guards import GuardSet
 from .state import BotState, StateStore
-from .tunables import apply_tunables, describe_params, params_dict
+from .tunables import (
+    apply_tunables,
+    describe_params,
+    feasibility_problems,
+    params_dict,
+    tick_size,
+)
 
 LOGGER = logging.getLogger("sharkbot.orchestrator")
 
@@ -105,10 +111,20 @@ class Orchestrator:
         self.last_price_at: float | None = None
         self._cached_position: dict[str, Any] | None = None
 
+        # The price grid, learned from the contract: a band narrower than one
+        # step can never trigger, and that must be reported, never silent.
+        self._tick_size: float | None = None
+        self._price_precision: int | None = None
+        # the parameter set already warned about, so the log says it once
+        self._feasibility_warned_for: tuple[float, ...] | None = None
+
     # ------------------------------------------------------------------ boot
     def bootstrap(self) -> None:
         """Load the saved state and reconcile it with the live broker book."""
         self.state = self.store.load()
+        # learn the contract's price grid FIRST, so saved inputs can be judged
+        self.broker.ensure_preferences()
+        self._load_contract_resolution()
         self._apply_saved_params()
         if self.state.engine.baseline is not None:
             self.engine.restore(self.state.engine)
@@ -122,7 +138,6 @@ class Orchestrator:
             self.guards.ladder.rung = self.state.ladders_rung
         self._apply_daily_reset()
 
-        self.broker.ensure_preferences()
         position = self.broker.open_position()
         believed_open = self.engine.side is not Side.NONE
         if position is None and believed_open:
@@ -150,13 +165,57 @@ class Orchestrator:
             self._cache_position(position)
         self._save(force=True)
 
+    def _load_contract_resolution(self) -> None:
+        """Learn the smallest price step this contract can make."""
+        try:
+            rules = self.broker.rules
+            self._price_precision = int(rules.price_precision)
+            self._tick_size = tick_size(self._price_precision)
+            LOGGER.info(
+                "%s price grid: %g (pricePrecision=%d)",
+                self.config.symbol,
+                self._tick_size,
+                self._price_precision,
+            )
+        except Exception as exc:  # noqa: BLE001 - a diagnostic, never fatal
+            LOGGER.debug("could not read the price grid: %s", exc)
+
+    def feasibility(self) -> list[str]:
+        """Reasons no trade could trigger with the current inputs (empty = fine)."""
+        return feasibility_problems(
+            self.engine.params, price=self._mark_price, tick=self._tick_size
+        )
+
+    def _warn_if_infeasible(self) -> None:
+        """Say it loudly ONCE per parameter set, instead of never trading.
+
+        Keyed on the settings, not on the message: the message quotes the live
+        price, so comparing text would re-log on every single tick.
+        """
+        problems = self.feasibility()
+        if not problems:
+            self._feasibility_warned_for = None
+            return
+        params = self.engine.params
+        signature = (params.offset_pct, params.entry_zone_pct, self._tick_size or 0.0)
+        if signature == self._feasibility_warned_for:
+            return
+        self._feasibility_warned_for = signature
+        for problem in problems:
+            LOGGER.error("NO TRADE CAN TRIGGER — %s", problem)
+
     def _apply_saved_params(self) -> None:
         """Restart on the strategy inputs the operator last saved."""
         saved = self.state.engine_params
         if not saved:
             return
         try:
-            params = apply_tunables(self.engine.params, saved)
+            params = apply_tunables(
+                self.engine.params,
+                saved,
+                price=self._mark_price,
+                tick=self._tick_size,
+            )
         except (ValueError, TypeError) as exc:
             LOGGER.error(
                 "saved strategy inputs are unusable (%s) — keeping the configured ones",
@@ -242,6 +301,7 @@ class Orchestrator:
         self.last_price = price
         self.last_price_at = now
         self._mark(price)
+        self._warn_if_infeasible()
 
         if self._force_square_off:
             self._force_square_off = False
@@ -571,10 +631,14 @@ class Orchestrator:
         either the old set or the new one, never a half-applied mix, and a
         rejected value leaves the engine untouched.
         """
-        params = apply_tunables(self.engine.params, updates)
+        params = apply_tunables(
+            self.engine.params, updates, price=self._mark_price, tick=self._tick_size
+        )
         self.engine.params = params
         self.state.engine_params = params_dict(params)
         self._save(force=True)
+        self._feasibility_warned_for = None
+        self._warn_if_infeasible()
         self.log(f"strategy inputs updated: {describe_params(params)}")
         return params_dict(params)
 
@@ -674,6 +738,9 @@ class Orchestrator:
                 ),
             },
             "params": params_dict(self.engine.params),
+            "tick_size": self._tick_size,
+            "price_precision": self._price_precision,
+            "feasibility": self.feasibility(),
             "halted": self._halted_reason,
             "last_action": self.last_action,
             "last_error": self.last_error,

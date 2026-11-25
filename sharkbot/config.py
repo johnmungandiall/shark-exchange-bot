@@ -95,7 +95,17 @@ class BotConfig:
     request_timeout_s: float = 15.0
 
     # --- strategy -----------------------------------------------------
-    engine: EngineParams = field(default_factory=EngineParams)
+    # The Index Cross playbook was written for an index with fractional
+    # precision.  SOLINR quotes with pricePrecision=0, so its price moves in
+    # whole 1 INR steps: at ~6635 one step is 0.0151%, which makes the playbook's
+    # 0.005% breakout band WIDER THAN NOTHING but still inside a single step —
+    # the two entry lines land between two tradeable prices and no breakout can
+    # ever be observed.  These defaults are therefore the smallest 3-tick band,
+    # with the entry zone sized to contain a real post-breakout price.
+    # ``sharkbot.tunables.feasibility_problems`` re-checks this every tick.
+    engine: EngineParams = field(
+        default_factory=lambda: EngineParams(offset_pct=0.05, entry_zone_pct=0.1)
+    )
 
     # --- guards -------------------------------------------------------
     adverse_stop_enabled: bool = False
@@ -194,12 +204,12 @@ def load_config(env_file: Path | None = None, live_override: bool | None = None)
     env: dict[str, str] = {**file_values, **{k: v for k, v in os.environ.items() if v}}
 
     engine = EngineParams(
-        offset_pct=_as_float(env, "INDEX_CROSS_OFFSET_PCT", 0.005),
+        offset_pct=_as_float(env, "INDEX_CROSS_OFFSET_PCT", 0.05),
         trail_pct=_as_float(env, "INDEX_CROSS_TRAIL_PCT", 0.05),
         bottom_trail_pct=_as_float(env, "INDEX_CROSS_BOTTOM_TRAIL_PCT", 0.05),
         bottom_offset_pct=_as_float(env, "INDEX_CROSS_BOTTOM_OFFSET_PCT", 0.005),
         seed_ticks=_as_int(env, "INDEX_CROSS_SEED_TICKS", 1),
-        entry_zone_pct=_as_float(env, "INDEX_CROSS_ENTRY_ZONE_PCT", 0.01),
+        entry_zone_pct=_as_float(env, "INDEX_CROSS_ENTRY_ZONE_PCT", 0.1),
         entry_zone_timeout_s=_as_float(env, "INDEX_CROSS_ENTRY_ZONE_TIMEOUT_SECONDS", 5.0),
         entry_delay_s=_as_float(env, "STRATEGY_DELAY_ICX_ENTRY_MS", 100.0) / 1000.0
         if _as_bool(env, "STRATEGY_DELAY_ICX_ENTRY_ENABLED", True)

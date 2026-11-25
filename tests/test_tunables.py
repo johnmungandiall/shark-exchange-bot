@@ -25,7 +25,9 @@ from sharkbot.tunables import (
     TUNABLES,
     apply_tunables,
     describe_params,
+    feasibility_problems,
     params_dict,
+    tick_size,
     tunables_view,
 )
 from sharkbot.ui import ACTION_HEADER, UiServer
@@ -358,6 +360,83 @@ class UiParamsEndpointTests(unittest.TestCase):
         self.assertIn("btnApplyParams", html)
         # the page posts through act("params", …), which builds "/api/params"
         self.assertIn('act("params"', html)
+
+
+class FeasibilityTests(unittest.TestCase):
+    """A setting that can never trigger must be caught, not traded silently.
+
+    This is the bug the user hit: on SOLINR (pricePrecision=0, so 1 INR steps)
+    a 0.005% breakout band at ~6635 is 0.33 INR -- narrower than one tick -- so
+    the two entry lines land between two tradeable prices and no entry can ever
+    be observed.
+    """
+
+    PRICE = 6635.0
+    TICK = 1.0
+
+    def params(self, offset=0.05, zone=0.1) -> EngineParams:
+        return EngineParams(offset_pct=offset, entry_zone_pct=zone)
+
+    def test_tick_size_follows_price_precision(self):
+        self.assertEqual(tick_size(0), 1.0)
+        self.assertEqual(tick_size(2), 0.01)
+        self.assertEqual(tick_size(4), 0.0001)
+
+    def test_the_old_default_band_is_narrower_than_one_tick(self):
+        problems = feasibility_problems(
+            self.params(offset=0.005, zone=0.01), price=self.PRICE, tick=self.TICK
+        )
+        self.assertTrue(problems)
+        self.assertTrue(any("1 INR steps" in p for p in problems))
+
+    def test_the_stuck_floor_value_is_reported(self):
+        problems = feasibility_problems(
+            self.params(offset=0.0001, zone=0.01), price=self.PRICE, tick=self.TICK
+        )
+        self.assertTrue(problems)
+
+    def test_a_workable_setting_reports_nothing(self):
+        self.assertEqual(
+            feasibility_problems(self.params(), price=self.PRICE, tick=self.TICK), []
+        )
+
+    def test_a_zone_too_small_for_the_first_tick_is_reported(self):
+        # generous breakout, but the zone cannot contain the next whole price
+        problems = feasibility_problems(
+            self.params(offset=0.05, zone=0.001), price=self.PRICE, tick=self.TICK
+        )
+        self.assertTrue(any("entry zone" in p for p in problems))
+
+    def test_unknown_price_or_tick_never_invents_a_problem(self):
+        self.assertEqual(
+            feasibility_problems(self.params(offset=0.005), price=None, tick=None), []
+        )
+        self.assertEqual(
+            feasibility_problems(self.params(offset=0.005), price=0.0, tick=1.0), []
+        )
+
+    def test_apply_tunables_refuses_an_untradeable_edit(self):
+        """The whole point: a bad edit is rejected, not accepted then ignored."""
+        with self.assertRaises(ValueError) as caught:
+            apply_tunables(
+                self.params(), {"offset_pct": 0.0001}, price=self.PRICE, tick=self.TICK
+            )
+        self.assertIn("1 INR steps", str(caught.exception))
+
+    def test_apply_tunables_accepts_a_workable_edit(self):
+        updated = apply_tunables(
+            self.params(), {"offset_pct": 0.2}, price=self.PRICE, tick=self.TICK
+        )
+        self.assertAlmostEqual(updated.offset_pct, 0.2)
+
+    def test_the_configured_default_is_tradeable_on_this_contract(self):
+        """Guards against shipping a default that can never fire."""
+        from sharkbot.config import BotConfig
+
+        shipped = BotConfig(api_key="k", api_secret="s").engine
+        self.assertEqual(
+            feasibility_problems(shipped, price=self.PRICE, tick=self.TICK), []
+        )
 
 
 if __name__ == "__main__":

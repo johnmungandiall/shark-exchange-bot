@@ -252,6 +252,9 @@
   <button id="btnClose" class="danger" disabled>Square off</button>
 </header>
 
+<div id="warnBanner" class="banner err"
+     style="margin:16px 20px 0;max-width:1500px;display:none"></div>
+
 <main>
   <section>
     <h2>Price &amp; Base Line</h2>
@@ -313,6 +316,7 @@
       <span class="k">Leverage</span><span class="v mono" id="cfgLeverage">—</span>
       <span class="k">Margin mode</span><span class="v mono" id="cfgMarginMode">—</span>
       <span class="k">Margin / trade</span><span class="v mono" id="cfgMargin">—</span>
+      <span class="k">Price step</span><span class="v mono" id="cfgTick">—</span>
       <span class="k">Poll interval</span><span class="v mono" id="cfgPoll">—</span>
     </div>
   </section>
@@ -423,7 +427,19 @@ function render(data) {
       ? "Could not start: " + service.last_start_error
       : "The bot is stopped. Press Start to begin paper trading.";
     renderLog(data.log || []);
+    $("warnBanner").style.display = "none";
     return;
+  }
+
+  /* a setting that can never trigger must be impossible to miss */
+  const problems = bot.feasibility || [];
+  const warn = $("warnBanner");
+  if (problems.length) {
+    warn.innerHTML = "<strong>No trade can trigger.</strong> " +
+      problems.map(escapeHtml).join(" &middot; ");
+    warn.style.display = "block";
+  } else {
+    warn.style.display = "none";
   }
 
   /* price & line */
@@ -518,6 +534,8 @@ function render(data) {
   setText("cfgLeverage", (bot.leverage ?? "—") + "x");
   setText("cfgMarginMode", bot.margin_mode || "—");
   setText("cfgMargin", fmtMoney(bot.margin_per_trade, false) + " " + (bot.margin_asset || ""));
+  setText("cfgTick", bot.tick_size === null || bot.tick_size === undefined
+    ? "—" : bot.tick_size + " " + (bot.margin_asset || ""));
   setText("cfgPoll", (bot.poll_interval_s ?? "—") + "s");
 
   renderLog(data.log || []);

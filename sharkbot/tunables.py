@@ -84,6 +84,19 @@ TUNABLES: tuple[Tunable, ...] = (
         is_int=True,
         help="Distinct prices needed before the Base Line forms.",
     ),
+    Tunable(
+        name="entry_zone_pct",
+        label="Entry zone",
+        unit="%",
+        minimum=0.0,
+        maximum=100.0,
+        step=0.001,
+        help=(
+            "How far past the line an entry may be chased. Price further out "
+            "waits for a pullback. This GATES entries: too small and no entry "
+            "can ever fire."
+        ),
+    ),
 )
 
 _BY_NAME: dict[str, Tunable] = {spec.name: spec for spec in TUNABLES}
@@ -140,11 +153,19 @@ def _coerce(spec: Tunable, raw: object) -> float | int:
     return number
 
 
-def apply_tunables(params: EngineParams, updates: object) -> EngineParams:
+def apply_tunables(
+    params: EngineParams,
+    updates: object,
+    *,
+    price: float | None = None,
+    tick: float | None = None,
+) -> EngineParams:
     """Return a NEW validated ``EngineParams``; never mutates the live one.
 
     Building the replacement first and validating it means a rejected edit
-    leaves the engine exactly as it was.
+    leaves the engine exactly as it was.  When ``price`` and ``tick`` are known,
+    a setting that could never trigger a trade is refused too, instead of being
+    accepted and then silently doing nothing.
     """
     if not isinstance(updates, dict):
         raise ValueError("expected an object of strategy input values")
@@ -163,6 +184,7 @@ def apply_tunables(params: EngineParams, updates: object) -> EngineParams:
     coerced = {name: _coerce(_BY_NAME[name], raw) for name, raw in updates.items()}
     candidate = dataclasses.replace(params, **coerced)
     candidate.validate()
+    assert_feasible(candidate, price=price, tick=tick)
     return candidate
 
 
@@ -172,5 +194,101 @@ def describe_params(params: EngineParams) -> str:
     return (
         f"breakout {params.offset_pct:g}% · trailing {params.trail_pct:g}% "
         f"(line sits {trail:g}% back) · flat trail {params.bottom_trail_pct:g}% "
-        f"· seed {params.seed_ticks} tick(s)"
+        f"· seed {params.seed_ticks} tick(s) · zone {params.entry_zone_pct:g}%"
     )
+
+
+# --------------------------------------------------------------- feasibility
+# A percentage is meaningless until it is compared with the smallest move the
+# contract can actually make.  SOLINR quotes with pricePrecision=0, so its
+# price steps by a whole 1 INR.  A 0.005% band on a 6635 price is 0.33 INR --
+# narrower than a single step -- and an entry zone that small can never contain
+# a real price either.  The bot would then sit flat forever with no error to
+# explain it, which is exactly the failure this check exists to catch.
+
+
+def tick_size(price_precision: int) -> float:
+    """The smallest price increment the contract allows."""
+    try:
+        precision = int(price_precision)
+    except (TypeError, ValueError):
+        precision = 0
+    return 10.0 ** (-max(0, precision))
+
+
+def _first_price_beyond(level: float, tick: float, upward: bool) -> float:
+    """The nearest real price past ``level``, snapped to the price grid."""
+    if tick <= 0:
+        return level
+    steps = level / tick
+    if upward:
+        return math.ceil(steps - 1e-9) * tick
+    return math.floor(steps + 1e-9) * tick
+
+
+def minimum_workable_pct(price: float, tick: float) -> float | None:
+    """The smallest band, in percent, that spans at least one price step."""
+    if not math.isfinite(price) or price <= 0 or tick <= 0:
+        return None
+    return tick / price * 100.0
+
+
+def feasibility_problems(
+    params: EngineParams,
+    *,
+    price: float | None,
+    tick: float | None,
+) -> list[str]:
+    """Explain, in plain words, why no trade could ever trigger.
+
+    Returns an empty list when the settings can fire.  This is a *diagnostic*:
+    it never changes a decision, it only refuses to let the bot fail silently.
+    """
+    if price is None or tick is None:
+        return []
+    if not math.isfinite(price) or price <= 0 or tick <= 0:
+        return []
+
+    problems: list[str] = []
+    band = price * params.offset_pct / 100.0
+    if band < tick:
+        minimum = minimum_workable_pct(price, tick)
+        problems.append(
+            f"breakout distance {params.offset_pct:g}% is {band:.3f} INR at price "
+            f"{price:,.0f}, but the price only moves in {tick:g} INR steps — the "
+            f"two entry lines sit inside one step, so no breakout can ever be seen"
+            + (f" (use at least {minimum:.3f}%)" if minimum else "")
+        )
+
+    # The entry zone must be able to contain the first real price past the line.
+    zone = params.entry_zone_pct
+    if zone > 0:
+        for label, level, upward in (
+            ("upper", price * (1 + params.offset_pct / 100.0), True),
+            ("lower", price * (1 - params.offset_pct / 100.0), False),
+        ):
+            entry_price = _first_price_beyond(level, tick, upward)
+            limit = level * (1 + zone / 100.0) if upward else level * (1 - zone / 100.0)
+            outside = entry_price > limit if upward else entry_price < limit
+            if outside:
+                minimum = minimum_workable_pct(price, tick)
+                problems.append(
+                    f"entry zone {zone:g}% is too narrow: the nearest {label} price "
+                    f"past the line is {entry_price:,.2f}, outside the zone limit "
+                    f"{limit:,.2f} — every breakout is skipped as 'too far'"
+                    + (f" (use at least {minimum:.3f}%)" if minimum else "")
+                )
+                break
+    return problems
+
+
+def assert_feasible(
+    params: EngineParams,
+    *,
+    price: float | None,
+    tick: float | None,
+) -> None:
+    """Refuse settings that could never place a single order."""
+    problems = feasibility_problems(params, price=price, tick=tick)
+    if problems:
+        raise ValueError(problems[0])

@@ -89,6 +89,9 @@ class BotService:
         self.last_error: str | None = None
         self.last_start_error: str | None = None
         self.start_count = 0
+        # remembered so an edit made while stopped can still be tick-checked
+        self.last_known_price: float | None = None
+        self.tick_size: float | None = None
 
     # ------------------------------------------------------------- lifecycle
     @property
@@ -213,7 +216,12 @@ class BotService:
 
         # Never started: validate, then persist so the next start picks them up.
         try:
-            params = apply_tunables(self.config.engine, updates)
+            params = apply_tunables(
+                self.config.engine,
+                updates,
+                price=self.last_known_price,
+                tick=self.tick_size,
+            )
         except (ValueError, TypeError) as exc:
             return {"ok": False, "message": str(exc)}
 
@@ -262,6 +270,10 @@ class BotService:
         }
         if orchestrator is not None:
             payload["bot"] = orchestrator.snapshot()
+            if payload["bot"].get("price") is not None:
+                self.last_known_price = payload["bot"]["price"]
+            if payload["bot"].get("tick_size") is not None:
+                self.tick_size = payload["bot"]["tick_size"]
         else:
             payload["bot"] = None
         payload["tunables"] = tunables_view()
