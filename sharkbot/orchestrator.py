@@ -75,6 +75,7 @@ class Orchestrator:
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
         log: Callable[[str], None] = LOGGER.info,
+        live: bool | None = None,
     ) -> None:
         self.config = config
         self.client = client
@@ -88,7 +89,10 @@ class Orchestrator:
         self.sleep = sleep
         self.log = log
 
-        self.live = config.live
+        # the dashboard can start the bot in a mode that differs from the
+        # configured default — the mode the BROKER was built for must be the
+        # mode we report, never the config default
+        self.live = config.live if live is None else live
         self.realised_pnl = 0.0
         self.trades = 0
         # how many entry orders were actually sent and accepted — "trades"

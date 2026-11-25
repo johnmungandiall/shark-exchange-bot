@@ -248,6 +248,32 @@
     line-height: 1.4;
     margin-top: 4px;
   }
+
+  .chart-legend {
+    display: flex;
+    gap: 18px;
+    flex-wrap: wrap;
+    align-items: center;
+    margin-bottom: 10px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .chart-legend .dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    margin-right: 6px;
+  }
+  .chart-legend b { color: var(--text); font-weight: 600; }
+  .chart-wrap {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #0a0d12;
+    overflow: hidden;
+  }
+  #priceChart { display: block; width: 100%; height: 280px; }
+
   footer {
     text-align: center;
     color: #4d5867;
@@ -284,6 +310,14 @@
       <span class="k">Ticks</span><span class="v mono" id="ticks">0</span>
     </div>
     <p class="note" id="lineNote">Waiting for the first price tick…</p>
+  </section>
+
+  <section class="wide">
+    <h2>Live chart</h2>
+    <div class="chart-legend" id="chartLegend"></div>
+    <div class="chart-wrap">
+      <canvas id="priceChart"></canvas>
+    </div>
   </section>
 
   <section>
@@ -547,6 +581,9 @@ function render(data) {
   if (eng.flat_suppressed) lineNote += " Watermark frozen while a square-off settles.";
   setText("lineNote", lineNote);
 
+  updateLegend(bot);
+  if (running) pushChartPoint(bot);
+
   /* P&L */
   setText("totalPnl", fmtMoney(bot.total_pnl, true), cls(bot.total_pnl));
   setText("realised", fmtMoney(bot.realised_pnl, true), cls(bot.realised_pnl));
@@ -643,6 +680,205 @@ function renderLog(entries) {
       `</div>`;
   }).join("") || '<div class="row"><span class="m" style="color:#4d5867">no log lines yet</span></div>';
   if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+/* ------------------------------------------------------------ live chart */
+const CHART_HEIGHT = 280;
+const CHART_MAX_POINTS = 600;  // ~15 minutes at the 1.5 s poll rate
+const chartHistory = [];
+let chartCtx = null;
+let chartCanvas = null;
+let chartW = 0;
+let chartH = CHART_HEIGHT;
+function cssVar(name) {
+  const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return value || "#58a6ff";
+}
+
+function initChart() {
+  chartCanvas = $("priceChart");
+  if (!chartCanvas) return;
+  chartCtx = chartCanvas.getContext("2d");
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => { sizeChart(); drawChart(); }).observe(chartCanvas.parentElement);
+  } else {
+    window.addEventListener("resize", () => { sizeChart(); drawChart(); });
+  }
+  sizeChart();
+  drawChart();
+}
+
+function sizeChart() {
+  if (!chartCanvas || !chartCanvas.parentElement || !chartCtx) return;
+  const wrap = chartCanvas.parentElement;
+  const dpr = window.devicePixelRatio || 1;
+  chartW = Math.max(50, Math.floor(wrap.getBoundingClientRect().width));
+  chartCanvas.width = Math.round(chartW * dpr);
+  chartCanvas.height = Math.round(chartH * dpr);
+  chartCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+function buildLegend() {
+  const box = $("chartLegend");
+  if (!box || box.dataset.built) return;
+  box.dataset.built = "1";
+  box.innerHTML = [
+    ["lg_price", "--blue", "Price"],
+    ["lg_above", "--green", "Upper breakout"],
+    ["lg_baseline", "--purple", "Base Line"],
+    ["lg_below", "--red", "Lower breakout"],
+  ].map(([id, color, label]) =>
+    `<span><span class="dot" style="background:var(${color})"></span>${label} ` +
+    `<b class="mono" id="${id}">—</b></span>`
+  ).join("");
+}
+
+function updateLegend(bot) {
+  buildLegend();
+  const eng = (bot && bot.engine) || {};
+  setText("lg_price", bot ? fmtPrice(bot.price) : "—");
+  setText("lg_above", fmtPrice(eng.above));
+  setText("lg_baseline", fmtPrice(eng.baseline));
+  setText("lg_below", fmtPrice(eng.below));
+}
+
+function pushChartPoint(bot) {
+  if (!bot) return;
+  const price = Number(bot.price);
+  if (!Number.isFinite(price) || price <= 0) return;
+  const eng = bot.engine || {};
+  const pick = (v) => {
+    if (v === null || v === undefined || v === "") return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  };
+  chartHistory.push({
+    t: Date.now(),
+    price,
+    above: pick(eng.above),
+    baseline: pick(eng.baseline),
+    below: pick(eng.below),
+  });
+  if (chartHistory.length > CHART_MAX_POINTS) chartHistory.shift();
+  drawChart();
+}
+
+function fmtClock(ts) {
+  const d = new Date(ts);
+  const p = (x) => String(x).padStart(2, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function drawChart() {
+  const ctx = chartCtx;
+  if (!ctx) return;
+  const W = chartW, H = chartH;
+  ctx.clearRect(0, 0, W, H);
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
+  ctx.setLineDash([]);
+
+  if (!chartHistory.length) {
+    ctx.fillStyle = "#4d5867";
+    ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("Waiting for the first price tick…", W / 2, H / 2);
+    return;
+  }
+
+  /* y-range across everything visible */
+  let minY = Infinity, maxY = -Infinity;
+  for (const p of chartHistory) {
+    for (const v of [p.price, p.above, p.baseline, p.below]) {
+      if (v !== null) { if (v < minY) minY = v; if (v > maxY) maxY = v; }
+    }
+  }
+  let pad = (maxY - minY) * 0.08;
+  if (!(pad > 0)) pad = (Math.abs(maxY) || 1) * 0.001;
+  minY -= pad; maxY += pad;
+
+  const n = chartHistory.length;
+  const x = (i) => (n === 1 ? W / 2 : (i / (n - 1)) * W);
+  const y = (v) => H - ((v - minY) / (maxY - minY)) * H;
+
+  /* grid + y labels */
+  const GRID = 4;
+  const span = maxY - minY;
+  const decimals = span < 1 ? 4 : span < 10 ? 3 : 2;
+  ctx.font = "10px ui-monospace, SFMono-Regular, Consolas, monospace";
+  for (let g = 0; g <= GRID; g++) {
+    const gy = (g / GRID) * H;
+    ctx.strokeStyle = "#1c2330";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, gy);
+    ctx.lineTo(W, gy);
+    ctx.stroke();
+    const val = maxY - (g / GRID) * span;
+    ctx.fillStyle = "#56606d";
+    ctx.textAlign = "left";
+    ctx.textBaseline = g === 0 ? "top" : "bottom";
+    ctx.fillText(val.toFixed(decimals), 6, g === 0 ? 3 : gy - 3);
+  }
+
+  /* soft fill under the price */
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, "rgba(88, 166, 255, 0.16)");
+  grad.addColorStop(1, "rgba(88, 166, 255, 0)");
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.moveTo(x(0), H);
+  for (let i = 0; i < n; i++) ctx.lineTo(x(i), y(chartHistory[i].price));
+  ctx.lineTo(x(n - 1), H);
+  ctx.closePath();
+  ctx.fill();
+
+  /* series: upper breakout, base line, lower breakout, then price on top */
+  const series = [
+    [ (p) => p.above, cssVar("--green"), [5, 4] ],
+    [ (p) => p.baseline, cssVar("--purple"), [5, 4] ],
+    [ (p) => p.below, cssVar("--red"), [5, 4] ],
+    [ (p) => p.price, cssVar("--blue"), [] ],
+  ];
+  for (const [getter, color, dash] of series) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = dash.length ? 1.25 : 1.75;
+    ctx.setLineDash(dash);
+    ctx.beginPath();
+    let pen = false;
+    for (let i = 0; i < n; i++) {
+      const v = getter(chartHistory[i]);
+      if (v === null) { pen = false; continue; }
+      const X = x(i), Y = y(v);
+      if (!pen) { ctx.moveTo(X, Y); pen = true; }
+      else ctx.lineTo(X, Y);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  if (n === 1) {
+    ctx.fillStyle = cssVar("--blue");
+    ctx.beginPath();
+    ctx.arc(x(0), y(chartHistory[0].price), 2.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  /* time labels */
+  if (n >= 2) {
+    ctx.fillStyle = "#4d5867";
+    ctx.font = "10px ui-monospace, SFMono-Regular, Consolas, monospace";
+    ctx.textBaseline = "alphabetic";
+    ctx.textAlign = "left";
+    ctx.fillText(fmtClock(chartHistory[0].t), 6, H - 6);
+    if (chartW >= 360) {
+      ctx.textAlign = "center";
+      ctx.fillText(fmtClock(chartHistory[Math.floor(n / 2)].t), W / 2, H - 6);
+    }
+    ctx.textAlign = "right";
+    ctx.fillText(fmtClock(chartHistory[n - 1].t), W - 6, H - 6);
+  }
 }
 
 /* ------------------------------------------------------------------ actions */
@@ -761,6 +997,7 @@ async function refresh() {
   }
 }
 
+initChart();
 refresh();
 setInterval(refresh, 1500);
 </script>
