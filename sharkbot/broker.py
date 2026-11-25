@@ -1,0 +1,464 @@
+"""Order routing for the Index Cross bot.
+
+This is the only module that talks to the exchange about orders, and it is
+kept separate from the engine on purpose: the engine decides ``CALL``/``PUT``,
+this module decides which *future* to trade and at what size.
+
+Facts it relies on (verified against ``/v1/exchange/exchangeInfo``):
+
+* SOLINR is a PERPETUAL contract quoted in INR, ``pricePrecision = 0``,
+  ``quantityPrecision = 2``, market ``minQty = 0.01`` / ``maxQty = 1500``,
+  ``MIN_NOTIONAL = 554.9325`` INR, ``maxLeverage = 100``.
+* The exchange refuses a second position on the same contract pair
+  (error 3014) and a second open order (error 3013), so opening a new side
+  always closes the old one first.
+* Leverage/margin mode cannot be changed while a position or an order exists
+  (errors 2305, 2306, 2312, 2313).
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import time
+from dataclasses import dataclass
+from decimal import ROUND_DOWN, Decimal
+from typing import Any, Callable
+
+from .client import SharkClient, SharkError
+
+LOGGER = logging.getLogger("sharkbot.broker")
+
+# exchange error codes the router understands
+ERR_OPEN_POSITION = 3014
+ERR_OPEN_ORDER = 3013
+ERR_MIN_NOTIONAL = 3010
+ERR_INSUFFICIENT_MARGIN = 3018
+ERR_LEVERAGE_LOCKED = {2305, 2306, 2312, 2313, 2314}
+
+
+class BrokerError(RuntimeError):
+    """A trading action could not be completed safely."""
+
+
+@dataclass(frozen=True)
+class ContractRules:
+    symbol: str
+    price_precision: int
+    quantity_precision: int
+    min_qty: float
+    max_qty: float
+    min_notional: float
+    max_leverage: int
+    taker_fee_pct: float
+
+    @classmethod
+    def from_exchange_info(cls, info: dict[str, Any], symbol: str) -> "ContractRules":
+        contracts = info.get("contracts") if isinstance(info, dict) else None
+        if not isinstance(contracts, list):
+            raise BrokerError("exchangeInfo did not contain a contracts array")
+        contract = None
+        for item in contracts:
+            if isinstance(item, dict) and str(item.get("name", "")).upper() == symbol.upper():
+                contract = item
+                break
+        if contract is None:
+            names = [
+                str(item.get("name"))
+                for item in contracts
+                if isinstance(item, dict) and item.get("name")
+            ]
+            raise BrokerError(
+                f"contract {symbol} is not listed on this exchange "
+                f"(known symbols include: {', '.join(names[:8])} ...)"
+            )
+
+        min_qty = 0.0
+        max_qty = math.inf
+        min_notional = 0.0
+        for rule in contract.get("filters") or []:
+            if not isinstance(rule, dict):
+                continue
+            kind = str(rule.get("filterType", ""))
+            if kind.endswith("QTY_SIZE"):
+                min_qty = max(min_qty, _to_float(rule.get("minQty"), 0.0))
+                max_qty = min(max_qty, _to_float(rule.get("maxQty"), math.inf))
+            elif kind == "MIN_NOTIONAL":
+                min_notional = max(min_notional, _to_float(rule.get("notional"), 0.0))
+
+        return cls(
+            symbol=str(contract.get("name", symbol)).upper(),
+            price_precision=_to_int(contract.get("pricePrecision"), 0),
+            quantity_precision=_to_int(contract.get("quantityPrecision"), 2),
+            min_qty=min_qty,
+            max_qty=max_qty,
+            min_notional=min_notional,
+            max_leverage=_to_int(contract.get("maxLeverage"), 1),
+            taker_fee_pct=_to_float(contract.get("takerFee"), 0.0),
+        )
+
+
+def _to_float(value: Any, default: float) -> float:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return default
+    return result if math.isfinite(result) else default
+
+
+def _to_int(value: Any, default: int) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def floor_to_step(value: float, precision: int) -> float:
+    """Round a quantity DOWN to the contract's precision (never over-size)."""
+    if precision < 0:
+        precision = 0
+    quant = Decimal(1).scaleb(-precision)
+    return float(Decimal(str(value)).quantize(quant, rounding=ROUND_DOWN))
+
+
+@dataclass
+class Position:
+    """The slice of a position record the bot actually needs."""
+
+    position_id: str
+    symbol: str
+    side: str  # LONG / SHORT
+    quantity: float
+    entry_price: float
+    margin: float
+    leverage: int
+    unrealised_pnl: float
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> "Position | None":
+        """Return ``None`` when the record is unreadable — never guess a size."""
+        symbol = payload.get("contractPair") or payload.get("symbol")
+        quantity = _to_float(payload.get("quantity"), math.nan)
+        if not isinstance(symbol, str) or not math.isfinite(quantity):
+            return None
+        if quantity <= 0:
+            return None
+        side = str(payload.get("positionType") or "").upper()
+        if side not in {"LONG", "SHORT"}:
+            # a position with an unknown direction cannot be closed safely
+            return None
+        return cls(
+            position_id=str(payload.get("positionId") or payload.get("id") or ""),
+            symbol=symbol.upper(),
+            side=side,
+            quantity=quantity,
+            entry_price=_to_float(payload.get("entryPrice"), math.nan),
+            margin=_to_float(payload.get("marginInMarginAsset"), _to_float(payload.get("margin"), 0.0)),
+            leverage=_to_int(payload.get("leverage"), 0),
+            unrealised_pnl=_to_float(payload.get("unrealisedPnl"), 0.0),
+        )
+
+
+class Broker:
+    """Places and closes futures positions for one contract pair."""
+
+    def __init__(
+        self,
+        client: SharkClient,
+        *,
+        symbol: str,
+        margin_asset: str = "INR",
+        leverage: int = 20,
+        margin_mode: str = "ISOLATED",
+        margin_per_trade: float = 100.0,
+        fixed_quantity: float | None = None,
+        device_type: str = "WEB",
+        user_category: str = "EXTERNAL",
+        rules: ContractRules | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.client = client
+        self.symbol = symbol.upper()
+        self.margin_asset = margin_asset.upper()
+        self.leverage = int(leverage)
+        self.margin_mode = margin_mode.upper()
+        self.margin_per_trade = float(margin_per_trade)
+        self.fixed_quantity = fixed_quantity
+        self.device_type = device_type
+        self.user_category = user_category
+        self.sleep = sleep
+        self.clock = clock
+        self._rules = rules
+
+    # ------------------------------------------------------------- contract
+    @property
+    def rules(self) -> ContractRules:
+        if self._rules is None:
+            self._rules = ContractRules.from_exchange_info(
+                self.client.exchange_info(market=self.margin_asset), self.symbol
+            )
+        return self._rules
+
+    def load_rules(self) -> ContractRules:
+        self._rules = None
+        return self.rules
+
+    # --------------------------------------------------------------- sizing
+    def notional_for_trade(self) -> float:
+        return self.margin_per_trade * self.leverage
+
+    def margin_that_fits(self, available: float | None) -> tuple[float, str | None]:
+        """Clamp the per-trade margin to what the wallet can actually cover.
+
+        A configured margin larger than the free balance would make the very
+        first order fail with "Insufficient margin" (error 3018).  Rather than
+        sitting idle, the bot spends at most ``available`` minus a small buffer
+        and says so out loud.  Returns ``(margin, note)``.
+        """
+        if self.fixed_quantity is not None:
+            return self.margin_per_trade, None
+        if available is None or not math.isfinite(available) or available <= 0:
+            return self.margin_per_trade, None
+        budget = available * 0.98  # keep a hair back for fees
+        if budget >= self.margin_per_trade:
+            return self.margin_per_trade, None
+        note = (
+            f"configured margin {self.margin_per_trade:.2f} {self.margin_asset} exceeds "
+            f"the available balance {available:.2f}; using {budget:.2f} instead"
+        )
+        return budget, note
+
+    def minimum_margin_required(self, price: float) -> float:
+        """The smallest margin that still clears the exchange's notional floor."""
+        rules = self.rules
+        if rules.min_notional <= 0:
+            return 0.0
+        return rules.min_notional / max(1, self.leverage)
+
+    def quantity_for_price(self, price: float, available: float | None = None) -> float:
+        """Size the order so the position carries the configured margin."""
+        if not math.isfinite(price) or price <= 0:
+            raise BrokerError(f"cannot size an order at price {price!r}")
+        rules = self.rules
+        if self.fixed_quantity is not None:
+            qty = self.fixed_quantity
+        else:
+            margin, note = self.margin_that_fits(available)
+            if note:
+                LOGGER.warning(note)
+            qty = (margin * self.leverage) / price
+        qty = floor_to_step(qty, rules.quantity_precision)
+        if qty <= 0:
+            raise BrokerError(
+                f"computed quantity is zero at price {price}: raise "
+                f"MARGIN_PER_TRADE_INR (currently {self.margin_per_trade})"
+            )
+        if rules.min_qty and qty < rules.min_qty:
+            raise BrokerError(
+                f"quantity {qty} is below the contract minimum {rules.min_qty}"
+            )
+        if qty > rules.max_qty:
+            qty = floor_to_step(rules.max_qty, rules.quantity_precision)
+            LOGGER.warning("order size clamped to the contract maximum %s", rules.max_qty)
+        notional = qty * price
+        if rules.min_notional and notional < rules.min_notional:
+            needed = self.minimum_margin_required(price)
+            raise BrokerError(
+                f"order notional {notional:.2f} {self.margin_asset} is below the "
+                f"exchange minimum {rules.min_notional} {self.margin_asset} "
+                f"(that needs at least {needed:.2f} {self.margin_asset} of margin at "
+                f"{self.leverage}x); raise MARGIN_PER_TRADE_INR, LEVERAGE or the balance"
+            )
+        return qty
+
+    # ----------------------------------------------------------- preference
+    def ensure_preferences(self) -> dict[str, Any]:
+        """Apply leverage and margin mode, tolerating a locked contract."""
+        self.rules  # fail early if the symbol is not listed
+        try:
+            return self.client.update_preference(
+                self.symbol, self.leverage, self.margin_mode
+            )
+        except SharkError as exc:
+            if isinstance(exc.code, int) and exc.code in ERR_LEVERAGE_LOCKED:
+                LOGGER.warning(
+                    "leverage/margin mode not updated (%s) — the exchange reports an "
+                    "open order or position; keeping the existing setting",
+                    exc,
+                )
+                return {"skipped": True, "reason": str(exc)}
+            raise
+
+    def ensure_leverage(self) -> dict[str, Any]:
+        try:
+            return self.client.update_leverage(self.symbol, self.leverage)
+        except SharkError as exc:
+            if exc.code in {2305, 2306}:
+                LOGGER.warning("leverage update refused (%s); keeping current", exc)
+                return {"skipped": True, "reason": str(exc)}
+            raise
+
+    # ------------------------------------------------------------- position
+    def open_position(self, symbol: str | None = None) -> Position | None:
+        """The single open position for this symbol, or ``None`` when flat."""
+        symbol = (symbol or self.symbol).upper()
+        for record in self.client.positions("OPEN", symbol):
+            position = Position.from_payload(record)
+            if position is None:
+                # unreadable record: refuse to pretend the book is flat
+                raise BrokerError(f"unreadable open position record: {record!r}")
+            if position.symbol == symbol:
+                return position
+        return None
+
+    def flat_quantity(self) -> float | None:
+        """``None`` = unknown (read failed), ``0.0`` = flat, ``>0`` = open."""
+        try:
+            position = self.open_position()
+        except (SharkError, BrokerError) as exc:
+            LOGGER.warning("position book unreadable: %s", exc)
+            return None
+        return 0.0 if position is None else position.quantity
+
+    # ---------------------------------------------------------------- entry
+    def open(self, side: str, price: float) -> Position:
+        """Open a LONG (``CALL``) or SHORT (``PUT``) position."""
+        side = side.upper()
+        if side not in {"LONG", "SHORT"}:
+            raise BrokerError(f"side must be LONG or SHORT, got {side!r}")
+
+        existing = self.open_position()
+        if existing is not None:
+            raise BrokerError(
+                f"refusing to open {side}: a {existing.side} position of "
+                f"{existing.quantity} {self.symbol} is still open"
+            )
+        available = self.available_balance()
+        quantity = self.quantity_for_price(price, available=available)
+        self._cancel_open_orders()
+
+        payload = {
+            "placeType": "ORDER_FORM",
+            "quantity": quantity,
+            "side": "BUY" if side == "LONG" else "SELL",
+            "symbol": self.symbol,
+            "type": "MARKET",
+            "reduceOnly": False,
+            "marginAsset": self.margin_asset,
+            "deviceType": self.device_type,
+            "userCategory": self.user_category,
+        }
+        LOGGER.info(
+            "opening %s %s qty=%s (~%.2f %s notional at %s)",
+            side,
+            self.symbol,
+            quantity,
+            quantity * price,
+            self.margin_asset,
+            price,
+        )
+        try:
+            response = self.client.place_order(payload)
+        except SharkError as exc:
+            raise BrokerError(f"exchange rejected the {side} order: {exc}") from exc
+
+        position = self._await_position(expect_open=True)
+        if position is None:
+            raise BrokerError(
+                f"{side} order was accepted but no position appeared — check the "
+                f"exchange UI before trading again (response: {response!r})"
+            )
+        return position
+
+    # ---------------------------------------------------------------- close
+    def close(self, reason: str = "strategy exit") -> bool:
+        """Square off the open position.  Returns True when the book is flat."""
+        position = self.open_position()
+        if position is None:
+            return True
+        self._cancel_open_orders()
+        payload = {
+            "placeType": "ORDER_FORM",
+            "quantity": position.quantity,
+            "side": "SELL" if position.side == "LONG" else "BUY",
+            "symbol": position.symbol,
+            "type": "MARKET",
+            "reduceOnly": True,
+            "marginAsset": self.margin_asset,
+            "deviceType": self.device_type,
+            "userCategory": self.user_category,
+        }
+        LOGGER.info(
+            "closing %s %s qty=%s (%s)",
+            position.side,
+            position.symbol,
+            position.quantity,
+            reason,
+        )
+        try:
+            self.client.place_order(payload)
+        except SharkError as exc:
+            raise BrokerError(f"exchange rejected the closing order: {exc}") from exc
+        return self._await_flat()
+
+    def _cancel_open_orders(self) -> None:
+        try:
+            orders = self.client.open_orders(self.symbol)
+        except SharkError as exc:
+            LOGGER.warning("could not list open orders: %s", exc)
+            return
+        if not orders:
+            return
+        try:
+            self.client.cancel_all_orders()
+            LOGGER.info("cancelled %d stale open order(s)", len(orders))
+        except SharkError as exc:
+            LOGGER.warning("could not cancel open orders: %s", exc)
+
+    # --------------------------------------------------------------- waiters
+    def _await_position(
+        self, *, expect_open: bool, timeout: float = 6.0, interval: float = 0.4
+    ) -> Position | None:
+        deadline = self.clock() + timeout
+        while True:
+            position = self.open_position()
+            if expect_open and position is not None:
+                return position
+            if not expect_open and position is None:
+                return None
+            if self.clock() >= deadline:
+                return position
+            self.sleep(interval)
+
+    def _await_flat(self, timeout: float = 8.0, interval: float = 0.5) -> bool:
+        """A positive quantity still counts as 'close in flight'."""
+        deadline = self.clock() + timeout
+        while True:
+            quantity = self.flat_quantity()
+            if quantity == 0.0:
+                return True
+            if self.clock() >= deadline:
+                LOGGER.error(
+                    "position is still %s after %.1fs — close did not settle",
+                    "unknown" if quantity is None else f"{quantity}",
+                    timeout,
+                )
+                return False
+            self.sleep(interval)
+
+    # --------------------------------------------------------------- wallet
+    def wallet(self) -> dict[str, Any]:
+        return self.client.futures_wallet(self.margin_asset)
+
+    def available_balance(self) -> float | None:
+        try:
+            wallet = self.wallet()
+        except SharkError as exc:
+            LOGGER.warning("wallet unavailable: %s", exc)
+            return None
+        for key in ("maxWithdrawableBalance", "withdrawableBalance", "walletBalance"):
+            value = _to_float(wallet.get(key), math.nan)
+            if math.isfinite(value):
+                return value
+        return None

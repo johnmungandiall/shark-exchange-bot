@@ -1,0 +1,223 @@
+"""Broker sizing and paper-trading tests.
+
+The rules object mirrors the live SOLINR contract as returned by
+``/v1/exchange/exchangeInfo`` so the arithmetic is tested against reality.
+"""
+
+from __future__ import annotations
+
+import unittest
+
+from sharkbot.broker import Broker, BrokerError, ContractRules, floor_to_step
+from sharkbot.paper import PaperBroker
+
+SOLINR = ContractRules(
+    symbol="SOLINR",
+    price_precision=0,
+    quantity_precision=2,
+    min_qty=0.01,
+    max_qty=1500.0,
+    min_notional=554.9325,
+    max_leverage=100,
+    taker_fee_pct=0.1,
+)
+
+EXCHANGE_INFO = {
+    "markets": ["INR", "USDT"],
+    "contracts": [
+        {
+            "name": "SOLINR",
+            "pricePrecision": "0",
+            "quantityPrecision": "2",
+            "maxLeverage": "100",
+            "takerFee": 0.1,
+            "filters": [
+                {"maxQty": "1500", "minQty": "0.01", "filterType": "MARKET_QTY_SIZE"},
+                {"maxQty": "2500", "minQty": "0.01", "filterType": "LIMIT_QTY_SIZE"},
+                {"limit": "200", "filterType": "MAX_NUM_ORDERS"},
+                {"notional": "554.9325", "filterType": "MIN_NOTIONAL"},
+            ],
+        }
+    ],
+}
+
+
+class ContractRulesTests(unittest.TestCase):
+    def test_rules_are_read_from_exchange_info(self):
+        rules = ContractRules.from_exchange_info(EXCHANGE_INFO, "SOLINR")
+        self.assertEqual(rules.symbol, "SOLINR")
+        self.assertEqual(rules.price_precision, 0)
+        self.assertEqual(rules.quantity_precision, 2)
+        self.assertAlmostEqual(rules.min_qty, 0.01)
+        self.assertAlmostEqual(rules.max_qty, 1500.0)
+        self.assertAlmostEqual(rules.min_notional, 554.9325)
+        self.assertEqual(rules.max_leverage, 100)
+
+    def test_symbol_lookup_is_case_insensitive(self):
+        rules = ContractRules.from_exchange_info(EXCHANGE_INFO, "solinr")
+        self.assertEqual(rules.symbol, "SOLINR")
+
+    def test_unknown_symbol_raises(self):
+        with self.assertRaises(BrokerError) as caught:
+            ContractRules.from_exchange_info(EXCHANGE_INFO, "SOINR")
+        self.assertIn("not listed", str(caught.exception))
+
+    def test_missing_contracts_array_raises(self):
+        with self.assertRaises(BrokerError):
+            ContractRules.from_exchange_info({"markets": []}, "SOLINR")
+
+
+class FloorToStepTests(unittest.TestCase):
+    def test_rounds_down_never_up(self):
+        self.assertEqual(floor_to_step(1.999, 2), 1.99)
+        self.assertEqual(floor_to_step(1.991, 2), 1.99)
+        self.assertEqual(floor_to_step(0.019, 2), 0.01)
+
+    def test_zero_precision_gives_whole_units(self):
+        self.assertEqual(floor_to_step(12.9, 0), 12.0)
+
+
+class BrokerSizingTests(unittest.TestCase):
+    def make(self, **overrides):
+        kwargs = dict(
+            symbol="SOLINR",
+            rules=SOLINR,
+            leverage=20,
+            margin_per_trade=100.0,
+        )
+        kwargs.update(overrides)
+        return Broker(None, **kwargs)
+
+    def test_quantity_carries_the_configured_margin(self):
+        broker = self.make()
+        qty = broker.quantity_for_price(1000.0)
+        self.assertAlmostEqual(qty, 2.0)  # 100 margin * 20x / 1000
+
+    def test_quantity_is_floored_to_the_contract_precision(self):
+        broker = self.make(margin_per_trade=100.0, leverage=20)
+        qty = broker.quantity_for_price(333.0)  # 2000/333 = 6.006...
+        self.assertEqual(qty, 6.0)
+
+    def test_zero_price_is_refused(self):
+        broker = self.make()
+        with self.assertRaises(BrokerError):
+            broker.quantity_for_price(0.0)
+        with self.assertRaises(BrokerError):
+            broker.quantity_for_price(float("nan"))
+
+    def test_quantity_below_the_contract_minimum_is_refused(self):
+        broker = self.make(margin_per_trade=1.0, leverage=1)
+        with self.assertRaises(BrokerError) as caught:
+            broker.quantity_for_price(1000.0)
+        self.assertIn("zero", str(caught.exception).lower())
+
+    def test_notional_below_the_exchange_minimum_is_refused(self):
+        strict = ContractRules(
+            symbol="SOLINR",
+            price_precision=0,
+            quantity_precision=2,
+            min_qty=0.01,
+            max_qty=1500.0,
+            min_notional=1_000_000.0,
+            max_leverage=100,
+            taker_fee_pct=0.1,
+        )
+        broker = self.make(rules=strict)
+        with self.assertRaises(BrokerError) as caught:
+            broker.quantity_for_price(1000.0)
+        self.assertIn("minimum", str(caught.exception))
+
+    def test_fixed_quantity_overrides_the_margin_math(self):
+        # 1.0 qty at 1000 = 1000 INR notional, which clears the 554.93 minimum
+        broker = self.make(fixed_quantity=1.0)
+        self.assertAlmostEqual(broker.quantity_for_price(1000.0), 1.0)
+
+    def test_fixed_quantity_is_still_held_to_the_notional_minimum(self):
+        broker = self.make(fixed_quantity=0.5)  # 500 INR < 554.9325 minimum
+        with self.assertRaises(BrokerError):
+            broker.quantity_for_price(1000.0)
+
+    def test_oversized_order_is_clamped_to_the_contract_maximum(self):
+        small = ContractRules(
+            symbol="SOLINR",
+            price_precision=0,
+            quantity_precision=2,
+            min_qty=0.01,
+            max_qty=5.0,
+            min_notional=0.0,
+            max_leverage=100,
+            taker_fee_pct=0.1,
+        )
+        broker = self.make(rules=small, margin_per_trade=10_000.0)
+        self.assertAlmostEqual(broker.quantity_for_price(1000.0), 5.0)
+
+
+class PaperBrokerTests(unittest.TestCase):
+    def make(self, **overrides):
+        kwargs = dict(
+            symbol="SOLINR",
+            rules=SOLINR,
+            leverage=20,
+            margin_per_trade=100.0,
+            starting_balance=10_000.0,
+        )
+        kwargs.update(overrides)
+        return PaperBroker(None, **kwargs)
+
+    def test_open_creates_a_long_position(self):
+        broker = self.make()
+        position = broker.open("LONG", 1000.0)
+        self.assertEqual(position.side, "LONG")
+        self.assertAlmostEqual(position.quantity, 2.0)
+        self.assertAlmostEqual(position.margin, 100.0)
+        self.assertIsNotNone(broker.open_position())
+
+    def test_long_profit_is_realised_on_close(self):
+        broker = self.make()
+        broker.open("LONG", 1000.0)
+        broker.update_mark(1010.0)
+        self.assertTrue(broker.close())
+        self.assertIsNone(broker.open_position())
+        self.assertAlmostEqual(broker.available_balance(), 10_020.0)
+
+    def test_short_profit_is_realised_when_the_price_falls(self):
+        broker = self.make()
+        broker.open("SHORT", 1000.0)
+        broker.update_mark(990.0)
+        broker.close()
+        self.assertAlmostEqual(broker.available_balance(), 10_020.0)
+
+    def test_a_second_open_is_refused(self):
+        broker = self.make()
+        broker.open("LONG", 1000.0)
+        with self.assertRaises(BrokerError):
+            broker.open("LONG", 1001.0)
+
+    def test_flat_quantity_reports_zero_and_unknown_is_distinct(self):
+        broker = self.make()
+        self.assertEqual(broker.flat_quantity(), 0.0)
+        broker.open("LONG", 1000.0)
+        self.assertGreater(broker.flat_quantity(), 0.0)
+
+    def test_pnl_math_is_symmetric(self):
+        broker = self.make()
+        position = broker.open("LONG", 1000.0)
+        self.assertAlmostEqual(PaperBroker.pnl_at(position, 1100.0), 200.0)
+        self.assertAlmostEqual(PaperBroker.pnl_at(position, 900.0), -200.0)
+        self.assertAlmostEqual(PaperBroker.pnl_at(position, 1000.0), 0.0)
+
+    def test_junk_mark_yields_no_pnl(self):
+        broker = self.make()
+        position = broker.open("LONG", 1000.0)
+        self.assertEqual(PaperBroker.pnl_at(position, float("nan")), 0.0)
+        self.assertEqual(PaperBroker.pnl_at(position, 0.0), 0.0)
+
+    def test_wallet_reports_the_simulated_balance(self):
+        broker = self.make()
+        wallet = broker.wallet()
+        self.assertTrue(wallet["paper"])
+        self.assertAlmostEqual(float(wallet["walletBalance"]), 10_000.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

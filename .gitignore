@@ -14,3 +14,6 @@ venv/
 *.log
 logs/
 data/
+
+# bot runtime state (position belief, ladder rung, PnL)
+state/

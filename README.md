@@ -1,0 +1,130 @@
+# Shark Exchange — SOL/INR Index Cross bot
+
+An automated futures bot for **Shark Exchange** (`SOLINR`, INR-margined
+perpetual) implementing the Index Cross strategy from
+`copy stetegy/index-cross-bot-skill.md`, calibrated with the exported settings in
+`copy stetegy/qwantonomous-index-cross-NIFTY-2026-11-25T11-52-38.073331.json`.
+
+Paper trading is the default. Real orders require `--live`.
+
+---
+
+## 1. What the strategy does
+
+A **Base Line** forms automatically from the price series. Price crossing
+`base × (1 ± offset%)` opens a position; returning to the Base Line closes it.
+While a position is open the line trails the favourable extreme, so the exit
+ratchets with the market.
+
+```
+        base × (1 + offset%) ──break up──►  LONG  (CALL)
+        ─────────  Base Line (trails)  ──return──►  EXIT
+        base × (1 − offset%) ──break down──►  SHORT (PUT)
+```
+
+## 2. Layout
+
+| File | Responsibility |
+|---|---|
+| `sharkbot/engine.py` | Pure strategy engine — `on_tick(price, now) -> Decision`. No I/O. |
+| `sharkbot/signing.py` | HMAC-SHA256 signing (query string for GET, compact JSON for bodies). |
+| `sharkbot/client.py` | Signed REST client, rate limiting, **exchange-clock correction**. |
+| `sharkbot/broker.py` | Order routing, position handling, contract-rules sizing. |
+| `sharkbot/paper.py` | Dry-run broker used by default. |
+| `sharkbot/feed.py` | Last-price feed from `/v1/market/ticker24Hr/{pair}`. |
+| `sharkbot/guards.py` | Safety layer: freeze watchdog, outage reconcile, adverse stop, target ladder, session window. |
+| `sharkbot/orchestrator.py` | Wiring: feed → engine → guards → broker, plus state persistence. |
+| `sharkbot/state.py` | Durable state (atomic write, corrupt file moved to `.bak`). |
+| `tests/` | 111 unit tests, no network needed. |
+
+## 3. Configuration
+
+Copy `.env.example` to `.env` and fill in the real values:
+
+```
+EXCHANGE_URL=https://sharkexchange.in/
+API_KEY=...
+SECRET_KEY=...
+```
+
+Optional overrides (defaults shown):
+
+```
+SYMBOL=SOLINR                 MARGIN_ASSET=INR
+LEVERAGE=20                   MARGIN_MODE=ISOLATED
+MARGIN_PER_TRADE_INR=100      FIXED_QUANTITY=
+POLL_INTERVAL_S=1.2           TRADING_WINDOW=09:15:00-15:30:00
+INDEX_CROSS_OFFSET_PCT=0.005  INDEX_CROSS_TRAIL_PCT=0.05
+INDEX_CROSS_BOTTOM_TRAIL_PCT=0.05
+INDEX_CROSS_ENTRY_ZONE_PCT=0.01
+INDEX_CROSS_ENTRY_ZONE_TIMEOUT_SECONDS=5
+INDEX_CROSS_SEED_TICKS=1      INDEX_CROSS_SIDE_MODE=both
+STRATEGY_DELAY_ICX_ENTRY_MS=100   STRATEGY_DELAY_ICX_EXIT_MS=100
+INDEX_CROSS_TARGET_LADDER_ENABLED=true
+INDEX_CROSS_TARGET_LADDER_STEP=200
+INDEX_CROSS_TARGET_LADDER_MAX_GAP_ENABLED=true
+INDEX_CROSS_TARGET_LADDER_MAX_GAP=400
+INDEX_CROSS_TARGET_LADDER_SEED_TICKS=3
+ADVERSE_STOP_ENABLED=false    ADVERSE_STOP_PCT=10
+LIVE=false
+```
+
+`EXCHANGE_URL` points at the website; the bot uses
+`https://api.sharkexchange.in` for the API unless `API_BASE_URL` is set.
+
+## 4. Commands
+
+```
+python -m sharkbot check        # read-only pre-flight: rules, price, sizing, wallet
+python -m sharkbot run          # PAPER trading (no orders are sent)
+python -m sharkbot run --live   # REAL orders
+python -m sharkbot status       # saved state + open position
+python -m sharkbot close-all    # square off (asks y/N)
+python -m unittest discover -s tests -t .   # the test suite
+```
+
+Hold `Ctrl+C` once to stop: state is saved, the exit is graceful, and an open
+position is reported rather than silently abandoned.
+
+## 5. Exchange facts this bot is built on
+
+Verified against the live API and `docs/shark-api.md`:
+
+- Base URL `https://api.sharkexchange.in`; `SOLINR` is a PERPETUAL contract
+  quoted in INR, `pricePrecision=0`, `quantityPrecision=2`, market
+  `minQty=0.01`, `maxQty=1500`, `MIN_NOTIONAL=554.9325 INR`, `maxLeverage=100`.
+- Auth headers are `api-key` + `signature`; the signature is HMAC-SHA256 hex of
+  the query string (GET) or the compact JSON body (POST/PATCH/PUT/DELETE).
+- `/v1/exchange/exchangeInfo` is public and **rejects** a `timestamp` parameter.
+- The API validates the request `timestamp` against **its own** clock (error
+  4008 "Timestamp older than 5 seconds"). This bot measures the offset from the
+  HTTP `Date` header and corrects every timestamp, so a drifting machine clock
+  cannot silently block trading.
+- The exchange refuses a second position on the same pair (3014) and a second
+  open order (3013), so the bot closes before it opens.
+- Rate limits honoured: 20/s for place-order, 30/min for deletes, 60/min otherwise.
+
+## 6. Safety behaviour
+
+- **Outage:** a feed gap ≥ 3 s arms an outage; after 15 s without a price the bot
+  halts decisions and leaves the position untouched. When the feed returns it
+  reads the broker position book and only resets the engine if the book is
+  readable (`null` is unknown, never flat).
+- **Frozen price:** no change for `PRICE_FREEZE_S` (default 60 s) squares off.
+- **Suppression:** while a square-off is in flight the engine banks no watermark,
+  so the line cannot drift down under a live leg.
+- **Exits always fire.** The session window gates entries only.
+- **Sizing** never exceeds the wallet: if the configured margin is larger than
+  the available balance, the order is sized down and the reason is logged; if it
+  would fall under the exchange's minimum notional, the order is refused with
+  the exact margin required.
+
+## 7. Before going live
+
+1. Run `python -m sharkbot check` and confirm the sizing and wallet lines.
+2. Run `python -m sharkbot run` (paper) for a while and read `state/bot.log`.
+3. Fund the futures wallet above the minimum margin shown by `check`.
+4. Only then `python -m sharkbot run --live`.
+
+Futures trading with leverage can lose more than the margin posted. This bot
+implements a documented strategy; it is not financial advice.

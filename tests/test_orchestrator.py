@@ -1,0 +1,354 @@
+"""Orchestrator wiring tests — paper broker + fake feed, no network at all.
+
+These cover the behaviour that only shows up once the pieces are joined:
+entry blocking keeps the line, a square-off keeps the engine suppressed, a feed
+outage reconciles against the broker book, and the target ladder restarts only
+after a confirmed flat book.
+"""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from sharkbot.config import BotConfig
+from sharkbot.engine import Decision, EngineParams, IndexCrossEngine, Side, SideMode
+from sharkbot.feed import Tick
+from sharkbot.guards import (
+    AdverseStop,
+    FeedWatchdog,
+    GuardSet,
+    OutageTracker,
+    TargetLadder,
+    TradingWindow,
+)
+from sharkbot.orchestrator import Orchestrator
+from sharkbot.paper import PaperBroker
+from sharkbot.state import StateStore
+
+
+class FakeFeed:
+    """Feeds a scripted list of prices; ``None`` means 'read failed'."""
+
+    def __init__(self, clock) -> None:
+        self.prices: list[float | None] = []
+        self.clock = clock
+        self.symbol = "SOLINR"
+        self.reads = 0
+        self.failures = 0
+        self.last_error = None
+
+    def push(self, *prices) -> None:
+        self.prices.extend(prices)
+
+    def read(self):
+        self.reads += 1
+        if not self.prices:
+            return None
+        price = self.prices.pop(0)
+        if price is None:
+            self.failures += 1
+            return None
+        return Tick(price=price, at=self.clock(), symbol=self.symbol, raw={})
+
+
+class Clock:
+    def __init__(self, start: float = 1_700_000_000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+RULES = {
+    "markets": ["INR"],
+    "contracts": [
+        {
+            "name": "SOLINR",
+            "pricePrecision": "0",
+            "quantityPrecision": "2",
+            "maxLeverage": "100",
+            "takerFee": 0.1,
+            "filters": [
+                {"maxQty": "1500", "minQty": "0.01", "filterType": "MARKET_QTY_SIZE"},
+                {"notional": "554.9325", "filterType": "MIN_NOTIONAL"},
+            ],
+        }
+    ],
+}
+
+
+class FakeClient:
+    def __init__(self) -> None:
+        self.orders: list[dict] = []
+
+    def exchange_info(self, market=None):
+        return RULES
+
+    def ticker(self, symbol):
+        return {"c": "1000"}
+
+    def place_order(self, payload):
+        self.orders.append(payload)
+        return {"ok": True}
+
+
+def build(tmp: Path, *, price: float = 1000.0, live: bool = False, ladder=None, window=None):
+    clock = Clock()
+    feed = FakeFeed(clock)
+    client = FakeClient()
+    broker = PaperBroker(
+        client,
+        symbol="SOLINR",
+        margin_asset="INR",
+        leverage=20,
+        margin_per_trade=100.0,
+        starting_balance=10_000.0,
+        fixed_quantity=1.0,
+    )
+    config = BotConfig(
+        api_key="k",
+        api_secret="s",
+        symbol="SOLINR",
+        margin_asset="INR",
+        leverage=20,
+        margin_per_trade_inr=100.0,
+        fixed_quantity=1.0,
+        live=live,
+        state_file=tmp / "state.json",
+        log_file=tmp / "bot.log",
+        poll_interval_s=1.0,
+        engine=EngineParams(
+            offset_pct=0.005,
+            trail_pct=0.0,
+            bottom_trail_pct=0.0,
+            seed_ticks=1,
+            entry_zone_pct=0.0,
+            entry_zone_timeout_s=0.0,
+            entry_delay_s=0.0,
+            exit_delay_s=0.0,
+            flip_on_opposite=False,
+            side_mode=SideMode.BOTH,
+        ),
+    )
+    guards = GuardSet(
+        feed=FeedWatchdog(freeze_after_s=600.0),
+        outage=OutageTracker(gap_s=3.0, giveup_s=15.0),
+        adverse=AdverseStop(enabled=False),
+        ladder=ladder or TargetLadder(enabled=False),
+        window=window or TradingWindow(),
+    )
+    orchestrator = Orchestrator(
+        config,
+        client=client,
+        broker=broker,
+        feed=feed,
+        engine=IndexCrossEngine(config.engine),
+        guards=guards,
+        store=StateStore(config.state_file),
+        clock=clock,
+        sleep=lambda _s: None,
+        log=lambda _m: None,
+    )
+    return orchestrator, feed, clock, broker, client
+
+
+class OrchestratorTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_breakout_opens_a_paper_position(self):
+        bot, feed, clock, broker, _ = build(self.tmp)
+        bot.bootstrap()
+        feed.push(1000.0)
+        bot.cycle()
+        self.assertIs(bot.engine.side, Side.NONE)
+        feed.push(1000.5)  # > base * 1.00005
+        clock.advance(1)
+        result = bot.cycle()
+        self.assertIs(result.decision, Decision.ENTER_CALL)
+        self.assertEqual(result.action, "entered-long")
+        position = broker.open_position()
+        self.assertIsNotNone(position)
+        self.assertEqual(position.side, "LONG")
+
+    def test_base_line_return_closes_the_position(self):
+        bot, feed, clock, broker, _ = build(self.tmp)
+        bot.bootstrap()
+        feed.push(1000.0)
+        bot.cycle()
+        feed.push(1000.5)
+        clock.advance(1)
+        bot.cycle()
+        self.assertIsNotNone(broker.open_position())
+        feed.push(1000.0)
+        clock.advance(1)
+        result = bot.cycle()
+        self.assertIs(result.decision, Decision.EXIT)
+        self.assertIn("closed", result.action or "")
+        self.assertIsNone(broker.open_position())
+
+    def test_entry_blocked_keeps_the_line_and_opens_nothing(self):
+        window = TradingWindow(start="09:15:00", end="09:16:00")
+        bot, feed, clock, broker, _ = build(self.tmp, window=window)
+        bot.bootstrap()
+        feed.push(1000.0)
+        bot.cycle()
+        baseline = bot.engine.baseline
+        feed.push(1000.5)
+        clock.advance(1)
+        result = bot.cycle()
+        self.assertIn("entry-blocked", result.action or "")
+        self.assertIsNone(broker.open_position())
+        # the line survives: only the entry was gated
+        self.assertEqual(bot.engine.baseline, baseline)
+        self.assertIs(bot.engine.side, Side.NONE)
+
+    def test_exit_is_never_blocked_by_the_window(self):
+        window = TradingWindow(start="09:15:00", end="09:16:00")
+        bot, feed, clock, broker, _ = build(self.tmp, window=window)
+        bot.bootstrap()
+        # open a position while the window would allow it, then close outside it
+        feed.push(1000.0)
+        bot.cycle()
+        bot.guards.window = TradingWindow(start="00:00:00", end="00:00:01")
+        feed.push(1000.5)
+        clock.advance(1)
+        bot.cycle()
+        self.assertIsNone(broker.open_position())  # entry blocked
+        # now force an open position and confirm the exit still fires
+        broker.open("LONG", 1000.0)
+        bot.engine.seed(1000.0, Side.CALL, 1000.0)
+        feed.push(999.0)
+        clock.advance(1)
+        result = bot.cycle()
+        self.assertIs(result.decision, Decision.EXIT)
+        self.assertIn("closed", result.action or "")
+        self.assertIsNone(broker.open_position())
+
+    def test_feed_outage_with_a_flat_book_resets_the_engine(self):
+        bot, feed, clock, broker, _ = build(self.tmp)
+        bot.bootstrap()
+        feed.push(1000.0)
+        bot.cycle()
+        # engine believes a position is open, broker holds nothing
+        bot.engine.seed(1000.0, Side.CALL, 1000.0)
+        self.assertIsNotNone(bot.engine.baseline)
+        clock.advance(10)  # a 10 s gap > 3 s outage threshold
+        feed.push(1000.2)
+        bot.cycle()
+        # the stale CALL side is gone; a fresh line forms at the live price
+        self.assertIs(bot.engine.side, Side.NONE)
+        self.assertAlmostEqual(bot.engine.baseline, 1000.2, places=9)
+
+    def test_unreadable_book_after_an_outage_leaves_the_engine_alone(self):
+        bot, feed, clock, broker, _ = build(self.tmp)
+        bot.bootstrap()
+        feed.push(1000.0)
+        bot.cycle()
+        bot.engine.seed(1000.0, Side.CALL, 1000.0)
+
+        def broken(symbol=None):
+            raise RuntimeError("book down")
+
+        broker.open_position = broken  # type: ignore[assignment]
+        clock.advance(10)
+        feed.push(1000.2)
+        bot.cycle()
+        # the seed must survive: an unreadable book is unknown, not flat
+        self.assertIs(bot.engine.side, Side.CALL)
+
+    def test_ladder_squares_off_and_waits_for_seed_ticks(self):
+        ladder = TargetLadder(
+            enabled=True, step=1.0, max_gap_enabled=False, seed_ticks=2
+        )
+        bot, feed, clock, broker, _ = build(self.tmp, ladder=ladder)
+        bot.bootstrap()
+        feed.push(1000.0)
+        bot.cycle()
+        feed.push(1001.0)
+        clock.advance(1)
+        bot.cycle()
+        self.assertIsNotNone(broker.open_position())
+        # 1.0 of quantity * a 10 point move = 10 INR profit > the 1 INR rung
+        feed.push(1010.0)
+        clock.advance(1)
+        result = bot.cycle()
+        self.assertEqual(result.action, "ladder-restart")
+        self.assertIsNone(broker.open_position())
+        self.assertTrue(ladder.pending_restart)
+        feed.push(1010.0)
+        clock.advance(1)
+        self.assertEqual(bot.cycle().action, "ladder-seeding")
+        feed.push(1010.5)
+        clock.advance(1)
+        self.assertEqual(bot.cycle().action, "ladder-seeding")
+        self.assertFalse(ladder.pending_restart)
+
+    def test_state_survives_a_restart(self):
+        bot, feed, clock, broker, _ = build(self.tmp)
+        bot.bootstrap()
+        feed.push(1000.0)
+        bot.cycle()
+        bot._save(force=True)  # noqa: SLF001 - explicit save for the test
+        bot2, _, _, _, _ = build(self.tmp)
+        bot2.bootstrap()
+        self.assertAlmostEqual(bot2.engine.baseline, 1000.0)
+
+    def test_failed_feed_read_makes_no_decision(self):
+        bot, feed, clock, broker, _ = build(self.tmp)
+        bot.bootstrap()
+        feed.push(None)
+        result = bot.cycle()
+        self.assertIs(result.decision, Decision.NONE)
+        self.assertEqual(result.error, "feed")
+        self.assertIsNone(bot.engine.baseline)
+
+    def test_describe_reports_the_mode(self):
+        bot, _, _, _, _ = build(self.tmp)
+        described = bot.describe()
+        self.assertEqual(described["mode"], "PAPER")
+        self.assertEqual(described["symbol"], "SOLINR")
+        self.assertEqual(described["leverage"], 20)
+
+
+class StateStoreTests(unittest.TestCase):
+    def test_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            store = StateStore(path)
+            from sharkbot.state import BotState
+
+            state = BotState(realised_pnl=12.5, ladders_rung=200.0, day="2026-11-25")
+            state.engine.baseline = 1000.0
+            state.engine.side = "call"
+            store.save(state)
+            loaded = store.load()
+            self.assertEqual(loaded.realised_pnl, 12.5)
+            self.assertEqual(loaded.ladders_rung, 200.0)
+            self.assertEqual(loaded.engine.baseline, 1000.0)
+            self.assertEqual(loaded.engine.side, "call")
+
+    def test_corrupt_file_is_moved_aside(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            path.write_text("{not json", encoding="utf-8")
+            state = StateStore(path).load()
+            self.assertIsNone(state.engine.baseline)
+            self.assertTrue((Path(tmp) / "state.json.bak").exists())
+
+    def test_missing_file_gives_a_fresh_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = StateStore(Path(tmp) / "nope.json").load()
+            self.assertIsNone(state.engine.baseline)
+            self.assertEqual(state.realised_pnl, 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
