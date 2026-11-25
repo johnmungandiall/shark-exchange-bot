@@ -192,6 +192,23 @@
   .flag.on { background: #3a2d0d; border-color: #57430f; color: var(--amber); }
   .flag.bad { background: #3d1717; border-color: #5c2020; color: #ff9a94; }
 
+  #ordersTable th {
+    text-align: left;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: .6px;
+    color: var(--muted);
+    font-weight: 700;
+    padding: 6px 10px 6px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  #ordersTable td {
+    padding: 6px 10px 6px 0;
+    border-bottom: 1px solid #1e2530;
+    font-variant-numeric: tabular-nums;
+  }
+  #ordersTable tr:last-child td { border-bottom: none; }
+
   .pfield { display: block; margin-bottom: 14px; }
   .plabel {
     display: block;
@@ -275,7 +292,8 @@
     <div class="grid" style="margin-top:12px">
       <span class="k">Realised</span><span class="v mono" id="realised">0.00</span>
       <span class="k">Unrealised</span><span class="v mono" id="unrealised">—</span>
-      <span class="k">Trades</span><span class="v mono" id="trades">0</span>
+      <span class="k">Trades closed</span><span class="v mono" id="trades">0</span>
+      <span class="k">Bot fills (API)</span><span class="v mono" id="ordersPlaced" title="orders the bot placed, as the exchange recorded them">0</span>
       <span class="k">Cycles</span><span class="v mono" id="cycles">0</span>
       <span class="k">Uptime</span><span class="v mono" id="uptime">—</span>
     </div>
@@ -328,6 +346,26 @@
     <p class="note" id="paramNote">
       Breakout distance decides where entries trigger; trailing decides how far
       the Base Line follows price in a trade.
+    </p>
+  </section>
+
+  <section class="wide">
+    <h2>Recent orders — as the exchange recorded them</h2>
+    <p class="note" id="ordersNote" style="margin:0 0 10px">loading…</p>
+    <div style="overflow-x:auto">
+      <table id="ordersTable" style="width:100%;border-collapse:collapse;font-size:12.5px">
+        <thead>
+          <tr>
+            <th>Time (UTC)</th><th>Side</th><th>Type</th><th>Status</th>
+            <th>Qty</th><th>Avg price</th><th>Lev</th><th>Placed by</th>
+          </tr>
+        </thead>
+        <tbody id="ordersBody"></tbody>
+      </table>
+    </div>
+    <p class="note">
+      A market order fills instantly, so it never appears under the exchange's
+      “open orders”. This is the fill history, straight from the API.
     </p>
   </section>
 
@@ -391,6 +429,43 @@ function setText(id, text, extraClass) {
   }
 }
 
+/* ------------------------------------------------------------- recent orders */
+function renderOrders(data) {
+  const rows = data.recent_orders || [];
+  const body = $("ordersBody");
+  const note = $("ordersNote");
+
+  if (data.orders_error) {
+    note.textContent = "Could not read the order history: " + data.orders_error;
+  } else if (!rows.length) {
+    note.textContent = "No orders recorded on the exchange yet.";
+  } else {
+    const botCount = rows.filter((r) => r.by_bot && r.status === "FILLED").length;
+    note.textContent =
+      `${rows.length} most recent order(s) — ${botCount} placed by this bot ` +
+      `(the rest were manual web trades).`;
+  }
+
+  if (!rows.length) {
+    body.innerHTML = "";
+    return;
+  }
+  body.innerHTML = rows.map((r) => {
+    const sideClass = r.side === "BUY" ? "pos" : r.side === "SELL" ? "neg" : "flat";
+    const statusClass = r.status === "FILLED" ? "pos" : "flat";
+    return `<tr>` +
+      `<td class="mono">${escapeHtml(r.time || "—")}</td>` +
+      `<td class="${sideClass}" style="font-weight:700">${escapeHtml(r.side || "—")}</td>` +
+      `<td class="mono">${escapeHtml(r.type || "—")}</td>` +
+      `<td class="${statusClass}" style="font-weight:600">${escapeHtml(r.status || "—")}</td>` +
+      `<td class="mono">${escapeHtml(r.quantity || "—")}</td>` +
+      `<td class="mono">${escapeHtml(r.avg_price || "—")}</td>` +
+      `<td class="mono">${escapeHtml(r.leverage || "—")}</td>` +
+      `<td class="${r.by_bot ? "pos" : "flat"}">${r.by_bot ? "bot" : "manual"}</td>` +
+      `</tr>`;
+  }).join("");
+}
+
 /* ------------------------------------------------------------------- state */
 function render(data) {
   const bot = data.bot;
@@ -418,6 +493,7 @@ function render(data) {
   $("btnClose").disabled = busy;
   $("btnApplyParams").disabled = busy;
   renderParams(data);
+  renderOrders(data);
 
   if (!bot) {
     setText("price", "not running");
@@ -476,6 +552,11 @@ function render(data) {
   setText("realised", fmtMoney(bot.realised_pnl, true), cls(bot.realised_pnl));
   setText("unrealised", fmtMoney(bot.unrealised_pnl, true), cls(bot.unrealised_pnl));
   setText("trades", bot.trades ?? 0);
+  // count only what the BOT placed (deviceType API), from the exchange's own
+  // history — an in-memory counter resets on every restart and reads as zero
+  const botFills = (data.recent_orders || [])
+    .filter((r) => r.by_bot && r.status === "FILLED").length;
+  setText("ordersPlaced", botFills, botFills > 0 ? "pos" : "flat");
   setText("cycles", bot.cycles ?? 0);
   setText("uptime", fmtUptime(bot.uptime_s));
 

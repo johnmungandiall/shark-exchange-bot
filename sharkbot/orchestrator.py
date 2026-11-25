@@ -91,6 +91,10 @@ class Orchestrator:
         self.live = config.live
         self.realised_pnl = 0.0
         self.trades = 0
+        # how many entry orders were actually sent and accepted — "trades"
+        # below counts CLOSED round trips, so it stays 0 while a position is
+        # open even though an order was placed
+        self.orders_placed = 0
         self._busy = False
         self._close_attempts = 0
         self._close_not_before = 0.0
@@ -392,6 +396,7 @@ class Orchestrator:
             )
             self.state.believed_quantity = position.quantity
             self._cache_position(position)
+            self.orders_placed += 1
             self.log(
                 f"ENTER {side} {position.quantity} {self.config.symbol} @ {price} "
                 f"(margin {position.margin:.2f} {self.config.margin_asset})"
@@ -722,6 +727,7 @@ class Orchestrator:
             "unrealised_pnl": unrealised,
             "total_pnl": round(total, 2),
             "trades": self.trades,
+            "orders_placed": self.orders_placed,
             "cycles": self._cycles,
             "ladder": {
                 "enabled": self.guards.ladder.enabled,

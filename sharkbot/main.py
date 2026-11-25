@@ -307,12 +307,31 @@ def cmd_ui(
     handler.setLevel(logging.DEBUG)
     logging.getLogger().addHandler(handler)
 
+    # A separate read-only client for the order history, so polling the
+    # dashboard never touches the trading client's clock sync or rate budget.
+    history_client = SharkClient(
+        config.api_key,
+        config.api_secret,
+        config.api_base,
+        timeout=config.request_timeout_s,
+    )
+
+    def fetch_recent_orders() -> list[dict]:
+        payload = history_client.get(
+            "/v1/order/order-history",
+            {"symbol": config.symbol, "sortOrder": "desc", "pageSize": "12"},
+        )
+        rows = payload.get("data") if isinstance(payload, dict) else payload
+        return rows if isinstance(rows, list) else []
+
     service = BotService(
         config,
         builder=lambda want_live: build_clients(config, live=want_live),
         guards_factory=lambda: _build_guards(config),
         log_handler=handler,
+        orders_fetcher=fetch_recent_orders,
     )
+    service.start_orders_refresh()
     try:
         ui = UiServer(service, host=host, port=port, log_handler=handler)
     except OSError as exc:
@@ -334,6 +353,7 @@ def cmd_ui(
     except KeyboardInterrupt:
         print("\nShutting the dashboard down…")
     finally:
+        service.stop_orders_refresh()
         service.stop()
         ui.shutdown()
         logging.getLogger().removeHandler(handler)

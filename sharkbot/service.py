@@ -73,6 +73,8 @@ class BotService:
         log_handler: MemoryLogHandler | None = None,
         clock: Callable[[], float] = time.time,
         join_timeout: float = 15.0,
+        orders_fetcher: Callable[[], list[dict[str, Any]]] | None = None,
+        orders_interval: float = 10.0,
     ) -> None:
         self.config = config
         self._builder = builder
@@ -92,6 +94,17 @@ class BotService:
         # remembered so an edit made while stopped can still be tick-checked
         self.last_known_price: float | None = None
         self.tick_size: float | None = None
+
+        # Orders as the EXCHANGE recorded them.  A MARKET order fills at once,
+        # so it never appears in "open orders" — which makes a working bot look
+        # idle.  Reading the order history makes the fills visible instead.
+        self._orders_fetcher = orders_fetcher
+        self._orders_interval = max(2.0, float(orders_interval))
+        self._recent_orders: list[dict[str, Any]] = []
+        self._orders_error: str | None = None
+        self._orders_thread: threading.Thread | None = None
+        self._orders_stop = threading.Event()
+        self._orders_lock = threading.Lock()
 
     # ------------------------------------------------------------- lifecycle
     @property
@@ -240,6 +253,73 @@ class BotService:
             "params": params_dict(params),
         }
 
+    # ------------------------------------------------------------- orders
+    def start_orders_refresh(self) -> None:
+        """Begin polling the exchange's order history in the background."""
+        if self._orders_fetcher is None or self._orders_thread is not None:
+            return
+        thread = threading.Thread(
+            target=self._orders_loop, name="sharkbot-orders", daemon=True
+        )
+        self._orders_thread = thread
+        thread.start()
+
+    def stop_orders_refresh(self) -> None:
+        self._orders_stop.set()
+
+    def _orders_loop(self) -> None:
+        self._refresh_orders()
+        while not self._orders_stop.wait(self._orders_interval):
+            self._refresh_orders()
+
+    def _refresh_orders(self) -> None:
+        """Read-only history poll.  Never raises, never blocks the bot loop."""
+        if self._orders_fetcher is None:
+            return
+        try:
+            rows = self._orders_fetcher()
+        except Exception as exc:  # noqa: BLE001 - reported on the dashboard
+            with self._orders_lock:
+                self._orders_error = f"{type(exc).__name__}: {exc}"
+            return
+        normalised: list[dict[str, Any]] = []
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            try:
+                normalised.append(self._normalise_order(row))
+            except Exception:  # noqa: BLE001 - one odd row must not blank the table
+                continue
+        with self._orders_lock:
+            self._recent_orders = normalised
+            self._orders_error = None
+
+    @staticmethod
+    def _normalise_order(row: dict[str, Any]) -> dict[str, Any]:
+        """Trim an order-history record to what the dashboard shows."""
+
+        def text(key: str) -> str | None:
+            value = row.get(key)
+            return None if value is None else str(value)
+
+        stamp = text("updatedAt") or text("createdAt") or ""
+        return {
+            "time": stamp[:19].replace("T", " "),
+            "symbol": text("symbol"),
+            "side": text("side"),
+            "type": text("type"),
+            "status": text("status"),
+            "quantity": text("executedQty"),
+            "avg_price": text("avgPrice"),
+            "leverage": text("leverage"),
+            "reduce_only": bool(row.get("reduceOnly")),
+            # "API" means the bot sent it; "WEB" means a manual trade in the
+            # browser.  Counting both together would credit the bot with orders
+            # the operator placed by hand.
+            "device_type": text("deviceType"),
+            "by_bot": text("deviceType") == "API",
+        }
+
     # ---------------------------------------------------------------- views
     def snapshot(self, *, log_limit: int = 80) -> dict[str, Any]:
         orchestrator = self._orchestrator
@@ -282,4 +362,7 @@ class BotService:
             if payload["bot"] is not None
             else params_dict(self.config.engine)
         )
+        with self._orders_lock:
+            payload["recent_orders"] = list(self._recent_orders)
+            payload["orders_error"] = self._orders_error
         return payload
