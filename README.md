@@ -116,6 +116,31 @@ How it is wired, and why it is safe:
 
 Stopping the dashboard (Ctrl+C) stops the bot thread too and saves state.
 
+### Strategy inputs (editable from the page)
+
+The **Strategy inputs** panel lets you change the values that decide where the
+line sits and how it trails, without editing `.env` or restarting:
+
+- **Breakout distance** (`offset_pct`) — how far price must move past the Base
+  Line to enter. Upper level = `base × (1 + d)`, lower = `base × (1 − d)`.
+- **Trailing distance** (`trail_pct`) — how far the Base Line follows the best
+  price while in a trade. The line sits `breakout + trailing` away from it.
+- **Bottom trail (flat)** (`bottom_trail_pct`) — while flat, the line may only
+  ratchet down, this far above the lowest price seen. `0` switches it off.
+- **Seed ticks** (`seed_ticks`) — distinct prices needed before the line forms.
+
+Type a value and press **Apply inputs**; the live line uses the new numbers from
+the next tick. Each field shows its allowed range, and a value outside it is
+refused with a plain message (for example "Breakout distance must be at least
+0.0001 %, got -5") while the engine keeps running on the old value — the
+replacement parameter set is validated in full before it is swapped in, so a bad
+entry can never leave the bot half-tuned.
+
+Applied values are written to the state file, so a restart keeps them. The
+process environment (`.env`) remains the starting default; a saved value wins
+over it.
+
+
 ## 5. Exchange facts this bot is built on
 
 Verified against the live API and `docs/shark-api.md`:

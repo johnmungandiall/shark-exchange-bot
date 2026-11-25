@@ -24,6 +24,7 @@ LOGGER = logging.getLogger("sharkbot.state")
 @dataclass
 class BotState:
     engine: EngineState = field(default_factory=EngineState)
+    engine_params: dict[str, Any] | None = None
     ladders_rung: float | None = None
     believed_open_side: str | None = None
     believed_quantity: float | None = None
@@ -35,6 +36,7 @@ class BotState:
         return {
             "version": 1,
             "engine": self.engine.as_dict(),
+            "engine_params": self.engine_params,
             "ladder_rung": self.ladders_rung,
             "believed_open_side": self.believed_open_side,
             "believed_quantity": self.believed_quantity,
@@ -57,6 +59,7 @@ class BotState:
         )
         return cls(
             engine=engine,
+            engine_params=_opt_dict(payload.get("engine_params")),
             ladders_rung=_opt_float(payload.get("ladder_rung")),
             believed_open_side=payload.get("believed_open_side"),
             believed_quantity=_opt_float(payload.get("believed_quantity")),
@@ -73,6 +76,11 @@ def _opt_float(value: Any) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _opt_dict(value: Any) -> dict[str, Any] | None:
+    """A saved strategy-input block; anything else means "not set"."""
+    return value if isinstance(value, dict) and value else None
 
 
 class StateStore:

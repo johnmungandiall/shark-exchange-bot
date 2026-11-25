@@ -22,6 +22,8 @@ from typing import Any, Callable
 from .config import BotConfig
 from .feed import PriceFeed
 from .orchestrator import Orchestrator
+from .state import StateStore
+from .tunables import apply_tunables, params_dict, tunables_view
 
 LOGGER = logging.getLogger("sharkbot.service")
 
@@ -195,6 +197,41 @@ class BotService:
             "message": "position closed" if settled else "close did not settle",
         }
 
+    def update_params(self, updates: object) -> dict[str, Any]:
+        """Change the breakout / trailing inputs, live or for the next start."""
+        orchestrator = self._orchestrator
+        if orchestrator is not None:
+            try:
+                applied = orchestrator.update_params(updates)
+            except (ValueError, TypeError) as exc:
+                return {"ok": False, "message": str(exc)}
+            return {
+                "ok": True,
+                "message": "applied — the live line uses them from the next tick",
+                "params": applied,
+            }
+
+        # Never started: validate, then persist so the next start picks them up.
+        try:
+            params = apply_tunables(self.config.engine, updates)
+        except (ValueError, TypeError) as exc:
+            return {"ok": False, "message": str(exc)}
+
+        store = StateStore(self.config.state_file)
+        state = store.load()
+        state.engine_params = params_dict(params)
+        try:
+            store.save(state)
+        except OSError as exc:
+            return {"ok": False, "message": f"could not save the inputs: {exc}"}
+        self.config.engine = params
+        LOGGER.info("strategy inputs saved for the next start: %s", params_dict(params))
+        return {
+            "ok": True,
+            "message": "saved — the next start uses them",
+            "params": params_dict(params),
+        }
+
     # ---------------------------------------------------------------- views
     def snapshot(self, *, log_limit: int = 80) -> dict[str, Any]:
         orchestrator = self._orchestrator
@@ -227,4 +264,10 @@ class BotService:
             payload["bot"] = orchestrator.snapshot()
         else:
             payload["bot"] = None
+        payload["tunables"] = tunables_view()
+        payload["params"] = (
+            payload["bot"]["params"]
+            if payload["bot"] is not None
+            else params_dict(self.config.engine)
+        )
         return payload

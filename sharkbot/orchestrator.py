@@ -30,6 +30,7 @@ from .engine import Decision, IndexCrossEngine, Side
 from .feed import PriceFeed, Tick
 from .guards import GuardSet
 from .state import BotState, StateStore
+from .tunables import apply_tunables, describe_params, params_dict
 
 LOGGER = logging.getLogger("sharkbot.orchestrator")
 
@@ -108,6 +109,7 @@ class Orchestrator:
     def bootstrap(self) -> None:
         """Load the saved state and reconcile it with the live broker book."""
         self.state = self.store.load()
+        self._apply_saved_params()
         if self.state.engine.baseline is not None:
             self.engine.restore(self.state.engine)
             LOGGER.info(
@@ -147,6 +149,22 @@ class Orchestrator:
             self.state.believed_quantity = position.quantity
             self._cache_position(position)
         self._save(force=True)
+
+    def _apply_saved_params(self) -> None:
+        """Restart on the strategy inputs the operator last saved."""
+        saved = self.state.engine_params
+        if not saved:
+            return
+        try:
+            params = apply_tunables(self.engine.params, saved)
+        except (ValueError, TypeError) as exc:
+            LOGGER.error(
+                "saved strategy inputs are unusable (%s) — keeping the configured ones",
+                exc,
+            )
+            return
+        self.engine.params = params
+        LOGGER.info("restored saved strategy inputs: %s", describe_params(params))
 
     def _apply_daily_reset(self) -> None:
         today = datetime.fromtimestamp(self.clock()).date().isoformat()
@@ -545,6 +563,21 @@ class Orchestrator:
         }
 
     # ------------------------------------------------------- UI control API
+    def update_params(self, updates: object) -> dict[str, Any]:
+        """Apply validated strategy inputs to the live line.
+
+        The replacement ``EngineParams`` is built and validated first, then
+        swapped in with a single attribute assignment — so the bot thread sees
+        either the old set or the new one, never a half-applied mix, and a
+        rejected value leaves the engine untouched.
+        """
+        params = apply_tunables(self.engine.params, updates)
+        self.engine.params = params
+        self.state.engine_params = params_dict(params)
+        self._save(force=True)
+        self.log(f"strategy inputs updated: {describe_params(params)}")
+        return params_dict(params)
+
     def request_stop(self) -> None:
         """Ask the loop to finish the current cycle and exit (thread-safe)."""
         self._stop_requested = True
@@ -640,6 +673,7 @@ class Orchestrator:
                     self._clock_text(self.clock())
                 ),
             },
+            "params": params_dict(self.engine.params),
             "halted": self._halted_reason,
             "last_action": self.last_action,
             "last_error": self.last_error,

@@ -106,6 +106,10 @@ class UiServer:
             return self.service.stop()
         if name == "square-off":
             return self.service.square_off()
+        if name == "params":
+            # accept either a flat body or {"params": {...}}
+            values = body.get("params") if isinstance(body.get("params"), dict) else body
+            return self.service.update_params(values)
         return {"ok": False, "message": f"unknown action {name!r}"}
 
     def read_page(self) -> bytes:

@@ -191,6 +191,46 @@
   }
   .flag.on { background: #3a2d0d; border-color: #57430f; color: var(--amber); }
   .flag.bad { background: #3d1717; border-color: #5c2020; color: #ff9a94; }
+
+  .pfield { display: block; margin-bottom: 14px; }
+  .plabel {
+    display: block;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+    margin-bottom: 5px;
+  }
+  .plabel em {
+    color: var(--muted);
+    font-style: normal;
+    font-weight: 500;
+    font-size: 11.5px;
+  }
+  .pfield input {
+    width: 100%;
+    font: inherit;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: #0a0d12;
+    color: var(--text);
+  }
+  .pfield input:focus {
+    outline: none;
+    border-color: var(--blue);
+    box-shadow: 0 0 0 2px rgba(88, 166, 255, .18);
+  }
+  .pfield input:disabled { opacity: .5; }
+  .phelp {
+    display: block;
+    color: #6b7684;
+    font-size: 11.5px;
+    line-height: 1.4;
+    margin-top: 4px;
+  }
   footer {
     text-align: center;
     color: #4d5867;
@@ -277,6 +317,16 @@
     </div>
   </section>
 
+  <section>
+    <h2>Strategy inputs</h2>
+    <div id="paramFields"></div>
+    <button id="btnApplyParams" class="primary" style="width:100%">Apply inputs</button>
+    <p class="note" id="paramNote">
+      Breakout distance decides where entries trigger; trailing decides how far
+      the Base Line follows price in a trade.
+    </p>
+  </section>
+
   <section class="wide">
     <h2>Activity log</h2>
     <div id="log"><div class="row"><span class="m" style="color:#4d5867">waiting…</span></div></div>
@@ -322,6 +372,11 @@ function fmtUptime(seconds) {
   if (m) return `${m}m ${sec}s`;
   return `${sec}s`;
 }
+function escapeHtml(text) {
+  return String(text).replace(/[<>&"]/g, (c) => (
+    { "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;" }[c]
+  ));
+}
 function setText(id, text, extraClass) {
   const el = $(id);
   if (!el) return;
@@ -357,6 +412,8 @@ function render(data) {
   $("btnStart").disabled = running || busy;
   $("btnStop").disabled = !running || busy;
   $("btnClose").disabled = busy;
+  $("btnApplyParams").disabled = busy;
+  renderParams(data);
 
   if (!bot) {
     setText("price", "not running");
@@ -530,6 +587,66 @@ $("btnStart").addEventListener("click", () => {
 $("btnStop").addEventListener("click", () => act("stop", {}));
 $("btnClose").addEventListener("click", () => {
   if (confirm("Square off the open position now?")) act("square-off", {});
+});
+
+/* --------------------------------------------------------- strategy inputs */
+let paramSpecs = [];
+let paramsBuilt = false;
+
+function renderParams(data) {
+  paramSpecs = data.tunables || [];
+  const values = data.params || {};
+  const box = $("paramFields");
+
+  if (!paramsBuilt && paramSpecs.length) {
+    box.innerHTML = paramSpecs.map((spec) => {
+      const range = `allowed ${spec.min} to ${spec.max} ${escapeHtml(spec.unit)}`;
+      return `<label class="pfield">` +
+        `<span class="plabel">${escapeHtml(spec.label)} <em>(${escapeHtml(spec.unit)})</em></span>` +
+        `<input type="number" id="p_${escapeHtml(spec.name)}" ` +
+        `step="${spec.step}" min="${spec.min}" max="${spec.max}" ` +
+        `inputmode="decimal" autocomplete="off">` +
+        `<span class="phelp">${escapeHtml(spec.help)} <br>${range}.</span>` +
+        `</label>`;
+    }).join("");
+    paramsBuilt = true;
+  }
+
+  paramSpecs.forEach((spec) => {
+    const input = $("p_" + spec.name);
+    if (!input) return;
+    // never overwrite a value the operator is in the middle of typing
+    if (document.activeElement !== input) {
+      const value = values[spec.name];
+      input.value = (value === null || value === undefined) ? "" : value;
+    }
+  });
+
+  const offset = Number(values.offset_pct);
+  const trail = Number(values.trail_pct);
+  if (isFinite(offset) && isFinite(trail)) {
+    const distance = offset + trail;
+    setText("paramNote",
+      `In a trade the Base Line sits ${distance.toFixed(4)}% behind the best price ` +
+      `(breakout ${offset}% + trailing ${trail}%). Changes apply from the next tick.`);
+  }
+}
+
+$("btnApplyParams").addEventListener("click", () => {
+  if (busy || !paramSpecs.length) return;
+  const body = {};
+  let missing = null;
+  paramSpecs.forEach((spec) => {
+    const input = $("p_" + spec.name);
+    const raw = input ? input.value.trim() : "";
+    if (raw === "") missing = spec.label;
+    body[spec.name] = raw;
+  });
+  if (missing) {
+    alert("Please fill in " + missing + ".");
+    return;
+  }
+  act("params", body);
 });
 
 /* -------------------------------------------------------------------- poll */
