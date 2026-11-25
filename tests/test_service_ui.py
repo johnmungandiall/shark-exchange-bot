@@ -232,6 +232,51 @@ class ServiceTests(unittest.TestCase):
         # config untouched after a rejected edit
         self.assertEqual(service.config.leverage, 20)
 
+    def test_user_settings_survive_a_restart(self):
+        """Saved user settings must win over env defaults after a restart."""
+        service1 = make_service(self.tmp)
+        r1 = service1.update_params({"offset_pct": 0.25, "trail_pct": 1.5})
+        self.assertTrue(r1["ok"], r1.get("message"))
+        r2 = service1.update_order_settings(
+            {
+                "leverage": 33,
+                "margin_mode": "CROSS",
+                "margin_per_trade_inr": 250.0,
+                "fixed_quantity": "0.5",
+            }
+        )
+        self.assertTrue(r2["ok"], r2.get("message"))
+
+        # simulate a server restart: a brand-new service on the same state file
+        service2 = make_service(self.tmp)
+        started = service2.start(live=False)
+        self.assertTrue(started["ok"], started.get("message"))
+        self.addCleanup(service2.stop)
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not service2.running:
+            time.sleep(0.02)
+        self.assertTrue(service2.running)
+
+        # the saved engine inputs are applied during bootstrap, so poll until
+        # the snapshot reflects them rather than reading too early
+        snapshot = None
+        while time.time() < deadline:
+            snap = service2.snapshot()
+            params = (snap.get("bot") or {}).get("params") or {}
+            if params.get("offset_pct") == 0.25:
+                snapshot = snap
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(snapshot, "engine params were not restored after restart")
+        params = snapshot["bot"]["params"]
+        self.assertAlmostEqual(params["offset_pct"], 0.25)
+        self.assertAlmostEqual(params["trail_pct"], 1.5)
+        order = snapshot["order_settings"]
+        self.assertEqual(order["leverage"], 33)
+        self.assertEqual(order["margin_mode"], "CROSS")
+        self.assertAlmostEqual(order["margin_per_trade_inr"], 250.0)
+        self.assertAlmostEqual(order["fixed_quantity"], 0.5)
+
     def test_memory_log_handler_keeps_a_bounded_history(self):
         handler = MemoryLogHandler(capacity=3)
         import logging

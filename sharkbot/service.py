@@ -125,11 +125,13 @@ class BotService:
                 return {"ok": False, "message": "the bot is already running"}
             self.last_error = None
             self.last_start_error = None
-            # a saved order-setting edit wins over the environment defaults
+            # a saved order-setting edit wins over the environment defaults, but
+            # only after re-validation — a corrupt/out-of-range state file must
+            # never write junk onto the live config
             saved_order = StateStore(self.config.state_file).load().order_params
             if saved_order:
                 try:
-                    apply_to_config(self.config, saved_order)
+                    apply_to_config(self.config, validate_order_updates(saved_order))
                 except (ValueError, TypeError):
                     LOGGER.warning(
                         "saved order settings are unusable — keeping env defaults"
@@ -284,7 +286,7 @@ class BotService:
                 broker.fixed_quantity = values["fixed_quantity"]
             try:
                 result = broker.ensure_preferences()
-                if result.get("skipped"):
+                if isinstance(result, dict) and result.get("skipped"):
                     note = "leverage/margin mode may apply once no position is open"
             except Exception as exc:  # noqa: BLE001 - defer, never crash the dashboard
                 note = f"leverage/margin mode update deferred ({exc})"

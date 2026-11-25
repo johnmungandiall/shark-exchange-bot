@@ -18,6 +18,8 @@ from typing import Any
 
 MIN_LEVERAGE = 1
 MAX_LEVERAGE = 100
+MAX_FIXED_QUANTITY = 1500.0
+MAX_MARGIN_INR = 1e9
 MARGIN_MODES = {"ISOLATED", "CROSS"}
 
 ORDER_SETTING_KEYS = (
@@ -98,11 +100,18 @@ def validate_order_updates(updates: object) -> dict[str, Any]:
     fixed_raw = updates["fixed_quantity"]
     fixed_quantity = None
     if fixed_raw is not None and not (isinstance(fixed_raw, str) and not fixed_raw.strip()):
-        fixed_quantity = _number(fixed_raw, "Fixed quantity", minimum=0.0)
+        fixed_quantity = _number(
+            fixed_raw, "Fixed quantity", minimum=0.0, maximum=MAX_FIXED_QUANTITY
+        )
         if fixed_quantity == 0.0:
             fixed_quantity = None
 
-    margin = _number(updates["margin_per_trade_inr"], "Margin per trade", minimum=0.0)
+    margin = _number(
+        updates["margin_per_trade_inr"],
+        "Margin per trade",
+        minimum=0.0,
+        maximum=MAX_MARGIN_INR,
+    )
     if margin <= 0 and fixed_quantity is None:
         raise ValueError("set either a Margin per trade (> 0) or a Fixed quantity")
 
