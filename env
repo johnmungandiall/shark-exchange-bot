@@ -1,0 +1,7 @@
+# Copy this file to .env and fill in your real values:
+#   cp .env.example .env        (or: Copy-Item .env.example .env on Windows)
+# Never commit the real .env — it is git-ignored.
+
+EXCHANGE_URL=https://sharkexchange.in/
+API_KEY=aabf128a1879799774b5b89e23d574d8
+SECRET_KEY=73da38f308fa34166325d0d0d636871b
