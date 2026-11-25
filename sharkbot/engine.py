@@ -469,31 +469,24 @@ class IndexCrossEngine:
         if self.side is Side.CALL:
             if params.trail_pct > 0 and self.highest is not None:
                 self.baseline = max(self.baseline, self.highest * (1 - distance))
-            # Bottom trail also applies in a position: the exit line may never
-            # sit more than bottom_trail_pct% above the lowest price seen in
-            # this trade, so a deep dip cannot leave the line stranded far
-            # above the market.
-            if (
-                params.trail_pct > 0
-                and params.bottom_trail_pct > 0
-                and self.lowest is not None
-            ):
+            # Bottom trail anchors to the LIVE price, not the stale trade-wide
+            # low: in an uptrend the trade low never moves, so an anchor on it
+            # would pin the line at the entry and cancel the profit trail.  The
+            # live anchor only binds while price is falling, pulling the line
+            # down with a dip so a deep drop cannot leave it stranded high.
+            if params.trail_pct > 0 and params.bottom_trail_pct > 0:
                 self.baseline = min(
                     self.baseline,
-                    self.lowest * (1 + params.bottom_trail_pct / 100.0),
+                    price * (1 + params.bottom_trail_pct / 100.0),
                 )
             return
         if self.side is Side.PUT:
             if params.trail_pct > 0 and self.lowest is not None:
                 self.baseline = min(self.baseline, self.lowest * (1 + distance))
-            if (
-                params.trail_pct > 0
-                and params.bottom_trail_pct > 0
-                and self.highest is not None
-            ):
+            if params.trail_pct > 0 and params.bottom_trail_pct > 0:
                 self.baseline = max(
                     self.baseline,
-                    self.highest * (1 - params.bottom_trail_pct / 100.0),
+                    price * (1 - params.bottom_trail_pct / 100.0),
                 )
             return
 

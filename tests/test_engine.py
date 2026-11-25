@@ -200,33 +200,62 @@ class TrailingTests(unittest.TestCase):
         engine.on_tick(100.001, 2.0)
         self.assertEqual(engine.baseline, 100.0)
 
-    def test_call_bottom_trail_caps_the_line_in_position(self):
+    def test_call_bottom_band_does_not_block_the_profit_trail(self):
         engine = IndexCrossEngine(
             params(trail_pct=0.05, bottom_trail_pct=0.5)
         )
         engine.on_tick(100.0, 0.0)          # line forms at 100
         engine.on_tick(100.01, 1.0)         # CALL entry at 100.01
-        engine.on_tick(101.0, 2.0)          # new high: profit trail wants ~100.944
-        # bottom cap binds: line may not sit more than 0.5% above the lowest
-        # price seen in the trade (the 100.01 entry)
-        expected = 100.01 * (1 + 0.5 / 100.0)
+        engine.on_tick(101.0, 2.0)          # new high: profit trail locks ~100.944
+        expected = 101.0 * (1 - (0.005 + 0.05) / 100.0)
         self.assertAlmostEqual(engine.baseline, expected, places=9)
-        # price falls below the capped line -> exit on that very tick
+        # pullback below the trailed line exits on that very tick
         self.assertIs(engine.on_tick(100.4, 3.0), Decision.EXIT)
 
-    def test_put_bottom_trail_caps_the_line_in_position(self):
+    def test_put_bottom_band_does_not_block_the_profit_trail(self):
         engine = IndexCrossEngine(
             params(trail_pct=0.05, bottom_trail_pct=0.5)
         )
         engine.on_tick(100.0, 0.0)          # line forms at 100
         engine.on_tick(99.99, 1.0)          # PUT entry at 99.99
-        engine.on_tick(98.0, 2.0)           # new low: trail wants ~98.05
-        # bottom cap binds: line may not sit more than 0.5% below the highest
-        # price seen in the trade (the 99.99 entry)
-        expected = 99.99 * (1 - 0.5 / 100.0)
+        engine.on_tick(98.0, 2.0)           # new low: profit trail locks ~98.0539
+        expected = 98.0 * (1 + (0.005 + 0.05) / 100.0)
         self.assertAlmostEqual(engine.baseline, expected, places=9)
-        # price rises above the capped line -> exit on that very tick
+        # rally back above the trailed line exits on that very tick
         self.assertIs(engine.on_tick(99.5, 3.0), Decision.EXIT)
+
+    def test_call_bottom_band_pulls_the_line_down_on_a_dip_with_exit_delay(self):
+        engine = IndexCrossEngine(
+            params(trail_pct=0.05, bottom_trail_pct=0.3, exit_delay_s=1.0)
+        )
+        engine.on_tick(100.0, 0.0)
+        engine.on_tick(100.01, 1.0)         # CALL entry
+        engine.on_tick(102.0, 2.0)          # rally: line trails up to ~101.9439
+        self.assertAlmostEqual(engine.baseline, 102.0 * (1 - 0.00055), places=9)
+        # dip below the trailed line: exit is armed but delayed, and the bottom
+        # band pulls the line down toward the live dip instead of stranding it
+        engine.on_tick(101.3, 3.0)
+        self.assertIsNot(engine.last_decision, Decision.EXIT)
+        self.assertLessEqual(engine.baseline, 101.3 * (1 + 0.003) + 1e-9)
+        self.assertGreaterEqual(engine.baseline, 101.3 * (1 + 0.003) - 1e-9)
+        # delay elapses while price stays below the (pulled-down) line -> exit
+        self.assertIs(engine.on_tick(101.3, 4.0), Decision.EXIT)
+
+    def test_put_bottom_band_pulls_the_line_up_on_a_rally_with_exit_delay(self):
+        engine = IndexCrossEngine(
+            params(trail_pct=0.05, bottom_trail_pct=0.3, exit_delay_s=1.0)
+        )
+        engine.on_tick(100.0, 0.0)
+        engine.on_tick(99.99, 1.0)         # PUT entry
+        engine.on_tick(98.0, 2.0)          # sell-off: line trails down to ~98.0539
+        self.assertAlmostEqual(engine.baseline, 98.0 * (1 + 0.00055), places=9)
+        # rally above the trailed line: exit armed but delayed; band pulls the
+        # line up toward the live rally
+        engine.on_tick(98.7, 3.0)
+        self.assertIsNot(engine.last_decision, Decision.EXIT)
+        self.assertGreaterEqual(engine.baseline, 98.7 * (1 - 0.003) - 1e-9)
+        self.assertLessEqual(engine.baseline, 98.7 * (1 - 0.003) + 1e-9)
+        self.assertIs(engine.on_tick(98.7, 4.0), Decision.EXIT)
 
     def test_no_trail_in_position_when_trail_is_zero(self):
         engine = IndexCrossEngine(
