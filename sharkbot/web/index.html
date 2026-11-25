@@ -1098,6 +1098,7 @@ const ORDER_SPECS = [
     help: "Optional override; empty = size by margin." },
 ];
 let orderBuilt = false;
+const dirtyOrder = new Set();
 
 function renderOrderSettings(data) {
   const values = data.order_settings || {};
@@ -1120,12 +1121,17 @@ function renderOrderSettings(data) {
         `<span class="phelp">${escapeHtml(spec.help)}</span>` +
         `</label>`;
     }).join("");
+    box.querySelectorAll("select, input").forEach((el) => {
+      el.addEventListener(el.tagName === "SELECT" ? "change" : "input", () =>
+        dirtyOrder.add(el.id.replace(/^o_/, ""))
+      );
+    });
     orderBuilt = true;
   }
   ORDER_SPECS.forEach((spec) => {
     const el = $("o_" + spec.name);
     if (!el) return;
-    if (document.activeElement !== el) {
+    if (document.activeElement !== el && !dirtyOrder.has(spec.name)) {
       const value = values[spec.name];
       if (spec.kind === "select") {
         el.value = String(value || "ISOLATED").toUpperCase();
@@ -1157,7 +1163,7 @@ $("btnApplyOrderSettings").addEventListener("click", () => {
     alert("Please fill in " + missing + ".");
     return;
   }
-  act("order-settings", body);
+  act("order-settings", body, () => dirtyOrder.clear());
 });
 
 /* ------------------------------------------------------- ladder settings */
@@ -1174,6 +1180,7 @@ const LADDER_SPECS = [
     help: "Distinct ticks after a rung before a new line may form." },
 ];
 let ladderBuilt = false;
+const dirtyLadder = new Set();
 
 function renderLadderSettings(data) {
   const values = data.ladder_settings || {};
@@ -1195,12 +1202,17 @@ function renderLadderSettings(data) {
         `<span class="phelp">${escapeHtml(spec.help)}</span>` +
         `</label>`;
     }).join("");
+    box.querySelectorAll("select, input").forEach((el) => {
+      el.addEventListener(el.tagName === "SELECT" ? "change" : "input", () =>
+        dirtyLadder.add(el.id.replace(/^l_/, ""))
+      );
+    });
     ladderBuilt = true;
   }
   LADDER_SPECS.forEach((spec) => {
     const el = $("l_" + spec.name);
     if (!el) return;
-    if (document.activeElement !== el) {
+    if (document.activeElement !== el && !dirtyLadder.has(spec.name)) {
       const value = values[spec.name];
       if (spec.kind === "select") {
         el.value = value ? "true" : "false";
@@ -1229,7 +1241,7 @@ $("btnApplyLadderSettings").addEventListener("click", () => {
     alert("Please fill in " + missing + ".");
     return;
   }
-  act("ladder-settings", body);
+  act("ladder-settings", body, () => dirtyLadder.clear());
 });
 
 /* -------------------------------------------------------------------- poll */

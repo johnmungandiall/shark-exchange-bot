@@ -291,6 +291,45 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(bot.cycle().action, "ladder-seeding")
         self.assertFalse(ladder.pending_restart)
 
+    def test_after_target_trigger_line_reforms_and_breakout_reenters(self):
+        """Each target trigger must close the position, let the baseline form
+        again, and re-enter on a fresh breakout."""
+        ladder = TargetLadder(
+            enabled=True, step=1.0, max_gap_enabled=False, seed_ticks=1
+        )
+        bot, feed, clock, broker, _ = build(self.tmp, ladder=ladder)
+        bot.bootstrap()
+        # form the baseline, then a breakout opens a position
+        feed.push(1000.0)
+        bot.cycle()
+        feed.push(1001.0)
+        clock.advance(1)
+        bot.cycle()
+        self.assertIsNotNone(broker.open_position())
+        # a big up-move exceeds the 1 INR rung -> ladder fires, position closes
+        feed.push(1010.0)
+        clock.advance(1)
+        result = bot.cycle()
+        self.assertEqual(result.action, "ladder-restart")
+        self.assertIsNone(broker.open_position())
+        self.assertTrue(ladder.pending_restart)
+        # seed completes (the ladder's own seed window)
+        feed.push(1010.0)
+        clock.advance(1)
+        self.assertEqual(bot.cycle().action, "ladder-seeding")
+        # a NEW baseline re-forms at a fresh price
+        feed.push(1011.0)
+        clock.advance(1)
+        bot.cycle()
+        self.assertIsNotNone(bot.engine.baseline)
+        # and a breakout past the fresh line must re-enter a position
+        feed.push(1012.0)
+        clock.advance(1)
+        result = bot.cycle()
+        self.assertIs(result.decision, Decision.ENTER_CALL)
+        self.assertEqual(result.action, "entered-long")
+        self.assertIsNotNone(broker.open_position())
+
     def test_state_survives_a_restart(self):
         bot, feed, clock, broker, _ = build(self.tmp)
         bot.bootstrap()
