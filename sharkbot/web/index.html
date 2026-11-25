@@ -942,7 +942,7 @@ function drawChart() {
 }
 
 /* ------------------------------------------------------------------ actions */
-async function act(action, body) {
+async function act(action, body, onOk) {
   if (busy) return;
   busy = true;
   document.querySelectorAll("header button").forEach((b) => (b.disabled = true));
@@ -956,6 +956,8 @@ async function act(action, body) {
     if (!payload.ok) {
       console.warn(action, payload.message);
       alert("Could not " + action + ": " + (payload.message || "unknown error"));
+    } else if (onOk) {
+      onOk();
     }
   } catch (err) {
     alert("Request failed: " + err);
@@ -995,6 +997,7 @@ $("btnClose").addEventListener("click", () => {
 /* --------------------------------------------------------- strategy inputs */
 let paramSpecs = [];
 let paramsBuilt = false;
+const dirtyParams = new Set();
 
 function renderParams(data) {
   paramSpecs = data.tunables || [];
@@ -1012,6 +1015,11 @@ function renderParams(data) {
         `<span class="phelp">${escapeHtml(spec.help)} <br>${range}.</span>` +
         `</label>`;
     }).join("");
+    box.querySelectorAll("input").forEach((el) => {
+      el.addEventListener("input", () =>
+        dirtyParams.add(el.id.replace(/^p_/, ""))
+      );
+    });
     paramsBuilt = true;
   }
 
@@ -1019,7 +1027,7 @@ function renderParams(data) {
     const input = $("p_" + spec.name);
     if (!input) return;
     // never overwrite a value the operator is in the middle of typing
-    if (document.activeElement !== input) {
+    if (document.activeElement !== input && !dirtyParams.has(spec.name)) {
       const value = values[spec.name];
       input.value = (value === null || value === undefined) ? "" : value;
     }
@@ -1049,7 +1057,7 @@ $("btnApplyParams").addEventListener("click", () => {
     alert("Please fill in " + missing + ".");
     return;
   }
-  act("params", body);
+  act("params", body, () => dirtyParams.clear());
 });
 
 /* ------------------------------------------------------- order settings */

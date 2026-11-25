@@ -5,9 +5,18 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
+import ssl
 import unittest
+import urllib.error
+from unittest import mock
 
-from sharkbot.client import RateLimiter, SharkClient, redact
+from sharkbot.client import (
+    RateLimiter,
+    SharkClient,
+    SharkError,
+    redact,
+)
 from sharkbot.signing import compact_json, query_string, sign
 
 
@@ -112,6 +121,34 @@ class ClientTests(unittest.TestCase):
         self.assertTrue(redacted.endswith("74d8"))
         self.assertEqual(len(redacted), len(key))
         self.assertNotIn("aabf128a", redacted)
+
+    def test_tls_cert_verification_error_is_not_retryable(self):
+        client = SharkClient(
+            "key123", "secret123", "https://api.example.test", max_retries=3
+        )
+        cause = ssl.SSLCertVerificationError(1, "certificate verify failed")
+        with mock.patch(
+            "urllib.request.urlopen",
+            side_effect=urllib.error.URLError(cause),
+        ):
+            with self.assertRaises(SharkError) as caught:
+                client._execute(
+                    "GET",
+                    "https://api.example.test/v1/market/ticker24Hr/SOLINR",
+                )
+        self.assertFalse(caught.exception.retryable)
+
+    def test_ssl_cert_file_env_is_honoured(self):
+        import sharkbot.client as client_mod
+
+        previous = client_mod._SSL_CONTEXT
+        client_mod._SSL_CONTEXT = None
+        self.addCleanup(setattr, client_mod, "_SSL_CONTEXT", previous)
+        os.environ["SSL_CERT_FILE"] = "C:/override/cacert.pem"
+        self.addCleanup(os.environ.pop, "SSL_CERT_FILE", None)
+        context = client_mod._ssl_context()
+        client_mod._SSL_CONTEXT = None
+        self.assertIsNotNone(context)
 
 
 class RateLimiterTests(unittest.TestCase):

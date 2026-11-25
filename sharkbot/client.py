@@ -15,9 +15,11 @@ from __future__ import annotations
 import email.utils
 import json
 import logging
+import os
 import random
 import re
 import socket
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -47,6 +49,41 @@ DEFAULT_HEADERS = {
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
 }
+
+_SSL_CONTEXT = None
+
+
+def _ssl_context() -> "ssl.SSLContext":
+    """Build the TLS context used for every connection.
+
+    Resolution order:
+      1. An explicit operator override via ``SSL_CERT_FILE`` / ``SSL_CERT_DIR``
+         is honoured as-is.
+      2. Otherwise the default OpenSSL store is used and *augmented* (not
+         replaced) with the ``certifi`` CA bundle when installed.  Merging is
+         strictly safer than ``create_default_context(cafile=...)``, which
+         discards the OS trust store: it still verifies corporate/AV roots
+         that certifi lacks, and an incomplete server chain that one bundle
+         cannot close may still resolve against the OS store.
+    """
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is not None:
+        return _SSL_CONTEXT
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
+        _SSL_CONTEXT = ssl.create_default_context()
+        return _SSL_CONTEXT
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+
+        ctx.load_verify_locations(cafile=certifi.where())
+        LOGGER.debug("TLS: default store + certifi (%s)", certifi.where())
+    except (ImportError, OSError, ssl.SSLError):
+        # certifi missing, unreadable, or its bundle failed to load — the
+        # already-valid default store is still fine; just say so.
+        LOGGER.warning("TLS: certifi unavailable/unreadable; using default store only")
+    _SSL_CONTEXT = ctx
+    return _SSL_CONTEXT
 
 
 def _server_epoch_from_headers(headers: object) -> float | None:
@@ -272,7 +309,7 @@ class SharkClient:
             request.add_header(key, value)
         try:
             with urllib.request.urlopen(
-                request, timeout=min(self.timeout, 10.0)
+                request, timeout=min(self.timeout, 10.0), context=_ssl_context()
             ) as response:
                 return _server_epoch_from_headers(response.headers)
         except urllib.error.HTTPError as exc:
@@ -308,14 +345,25 @@ class SharkClient:
         for key, value in merged.items():
             request.add_header(key, value)
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with urllib.request.urlopen(
+                request, timeout=self.timeout, context=_ssl_context()
+            ) as response:
                 raw = response.read()
         except urllib.error.HTTPError as exc:  # 4xx / 5xx
             raw = exc.read()
             text = raw.decode("utf-8", errors="replace") if raw else ""
             raise self._api_error(exc.code, text) from exc
         except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as exc:
-            raise SharkError(f"network error calling {url}: {exc}", retryable=True) from exc
+            # A certificate-verification failure is deterministic: retrying
+            # will always fail, so do not mark it retryable.
+            retryable = True
+            if isinstance(exc, urllib.error.URLError) and isinstance(
+                exc.reason, ssl.SSLCertVerificationError
+            ):
+                retryable = False
+            raise SharkError(
+                f"network error calling {url}: {exc}", retryable=retryable
+            ) from exc
         if not raw:
             return None
         try:
