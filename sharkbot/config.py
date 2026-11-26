@@ -74,7 +74,7 @@ class BotConfig:
     api_key: str
     api_secret: str
     api_base: str = DEFAULT_API_BASE
-    symbol: str = "SOLINR"
+    symbol: str = "XAUINR"
     margin_asset: str = "INR"
 
     # --- leverage / sizing (the "20x margin" requirement) -------------
@@ -226,7 +226,7 @@ def load_config(env_file: Path | None = None, live_override: bool | None = None)
         api_key=(env.get("API_KEY") or "").strip(),
         api_secret=(env.get("SECRET_KEY") or env.get("API_SECRET") or "").strip(),
         api_base=_api_base(env),
-        symbol=(env.get("SYMBOL") or "SOLINR").strip().upper(),
+        symbol=(env.get("SYMBOL") or "XAUINR").strip().upper(),
         margin_asset=(env.get("MARGIN_ASSET") or "INR").strip().upper(),
         leverage=_as_int(env, "LEVERAGE", 20),
         margin_mode=(env.get("MARGIN_MODE") or "ISOLATED").strip().upper(),
