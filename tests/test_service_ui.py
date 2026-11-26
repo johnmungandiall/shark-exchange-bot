@@ -22,6 +22,7 @@ from sharkbot.guards import AdverseStop, FeedWatchdog, GuardSet, OutageTracker, 
 from sharkbot.orchestrator import Orchestrator
 from sharkbot.paper import PaperBroker
 from sharkbot.service import BotService, MemoryLogHandler
+from sharkbot.state import StateStore
 from sharkbot.ui import ACTION_HEADER, UiServer
 
 RULES = ContractRules(
@@ -172,6 +173,53 @@ class ServiceTests(unittest.TestCase):
         service = make_service(self.tmp)
         result = service.stop()
         self.assertTrue(result["ok"])
+
+    def test_saved_settings_survive_a_restart_of_the_service(self):
+        """The user's preferences must come back after the server restarts.
+
+        A new ``BotService`` is a brand-new process: it starts from the .env
+        defaults, so only the state file can carry the operator's values back.
+        """
+        first = make_service(self.tmp)
+        self.assertTrue(first.update_order_settings({
+            "leverage": 42,
+            "margin_mode": "CROSS",
+            "margin_per_trade_inr": 777.0,
+            "fixed_quantity": None,
+        })["ok"])
+        self.assertTrue(first.update_ladder_settings({
+            "enabled": True, "step": 350.0, "max_gap_enabled": True,
+            "max_gap": 900.0, "seed_ticks": 5,
+        })["ok"])
+        self.assertTrue(first.update_symbol_settings({"symbol": "SOLINR"})["ok"])
+
+        # a fresh service = the dashboard process starting again
+        restarted = make_service(self.tmp)
+        snapshot = restarted.snapshot()
+
+        self.assertEqual(snapshot["order_settings"]["leverage"], 42)
+        self.assertEqual(snapshot["order_settings"]["margin_mode"], "CROSS")
+        self.assertAlmostEqual(snapshot["order_settings"]["margin_per_trade_inr"], 777.0)
+        self.assertAlmostEqual(snapshot["ladder_settings"]["step"], 350.0)
+        self.assertAlmostEqual(snapshot["ladder_settings"]["max_gap"], 900.0)
+        self.assertEqual(snapshot["ladder_settings"]["seed_ticks"], 5)
+        self.assertEqual(snapshot["symbol_settings"]["symbol"], "SOLINR")
+
+    def test_a_corrupt_saved_block_is_skipped_not_fatal(self):
+        """One unusable block must not stop the others — or the dashboard."""
+        seed = make_service(self.tmp)
+        seed.update_order_settings({
+            "leverage": 33, "margin_mode": "ISOLATED",
+            "margin_per_trade_inr": 250.0, "fixed_quantity": None,
+        })
+        store = StateStore(self.tmp / "state.json")
+        state = store.load()
+        state.ladder_params = {"enabled": "maybe", "step": "junk"}
+        store.save(state)
+
+        restarted = make_service(self.tmp)  # must not raise
+        snapshot = restarted.snapshot()
+        self.assertEqual(snapshot["order_settings"]["leverage"], 33)
 
     def test_stop_with_square_off_closes_the_open_position_first(self):
         """The requested flow, through the service the dashboard calls."""

@@ -145,6 +145,70 @@ class BotService:
         self._available_symbols: list[str] | None = None
         self._symbols_error: str | None = None
 
+        # The operator's saved settings must come back after a RESTART of the
+        # dashboard process, not only on the next Start: otherwise the page
+        # shows the .env defaults and the next edit would quietly overwrite the
+        # preferences with those defaults.
+        self.restore_saved_settings()
+
+    # ---------------------------------------------------------------- restore
+    def restore_saved_settings(self) -> dict[str, Any]:
+        """Re-apply every setting the operator saved, from the state file.
+
+        Called once when the service is built (so a restarted dashboard serves
+        the user's own values) and again on every start.  Each block is
+        re-validated first — a corrupt or out-of-range state file must never
+        write junk onto the live config — and a bad block is skipped with a
+        warning while the others still apply.
+        """
+        restored: dict[str, Any] = {}
+        try:
+            state = StateStore(self.config.state_file).load()
+        except Exception as exc:  # noqa: BLE001 - a broken state file is not fatal
+            LOGGER.warning("could not read the saved settings: %s", exc)
+            return restored
+
+        if state.order_params:
+            try:
+                apply_to_config(self.config, validate_order_updates(state.order_params))
+                restored["order_settings"] = order_settings_view(self.config)
+            except (ValueError, TypeError) as exc:
+                LOGGER.warning("saved order settings are unusable (%s) — keeping env defaults", exc)
+
+        if state.ladder_params:
+            try:
+                apply_ladder_to_config(
+                    self.config, validate_ladder_updates(state.ladder_params)
+                )
+                restored["ladder_settings"] = ladder_settings_view(self.config)
+            except (ValueError, TypeError) as exc:
+                LOGGER.warning("saved ladder settings are unusable (%s) — keeping env defaults", exc)
+
+        if state.symbol_params:
+            try:
+                apply_symbol_to_config(
+                    self.config, validate_symbol_updates(state.symbol_params)
+                )
+                restored["symbol_settings"] = symbol_settings_view(self.config)
+            except (ValueError, TypeError) as exc:
+                LOGGER.warning("saved symbol is unusable (%s) — keeping env default", exc)
+
+        if state.engine_params:
+            try:
+                self.config.engine = apply_tunables(
+                    self.config.engine, state.engine_params
+                )
+                restored["params"] = params_dict(self.config.engine)
+            except (ValueError, TypeError) as exc:
+                LOGGER.warning("saved strategy inputs are unusable (%s) — keeping env defaults", exc)
+
+        if restored:
+            LOGGER.info(
+                "restored the saved settings after a restart: %s",
+                ", ".join(sorted(restored)),
+            )
+        return restored
+
     # ------------------------------------------------------------- lifecycle
     @property
     def running(self) -> bool:
