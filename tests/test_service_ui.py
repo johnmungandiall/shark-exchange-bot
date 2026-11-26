@@ -221,6 +221,45 @@ class ServiceTests(unittest.TestCase):
         snapshot = restarted.snapshot()
         self.assertEqual(snapshot["order_settings"]["leverage"], 33)
 
+    def test_export_carries_the_pair_and_import_restores_it(self):
+        """The chosen symbol pair must travel in BOTH directions of the file."""
+        service = make_service(self.tmp)
+        service._symbols_fetcher = lambda: ["SOLINR", "BTCINR", "XAUINR"]
+        service.refresh_symbols()
+        self.assertTrue(service.update_symbol_settings({"symbol": "BTCINR"})["ok"])
+
+        document = service.export_settings()
+        # the exported file names the pair it was taken with
+        self.assertEqual(
+            document["settings"]["symbol_settings"], {"symbol": "BTCINR"}
+        )
+
+        # moving away, then importing the file, must bring the pair back
+        self.assertTrue(service.update_symbol_settings({"symbol": "SOLINR"})["ok"])
+        self.assertEqual(service.snapshot()["symbol_settings"], {"symbol": "SOLINR"})
+
+        result = service.import_settings(document)
+        self.assertTrue(result["ok"], result.get("message"))
+        self.assertEqual(service.snapshot()["symbol_settings"], {"symbol": "BTCINR"})
+        self.assertEqual(service.config.symbol, "BTCINR")
+        # and it is persisted, so the next start trades the imported pair
+        saved = StateStore(self.tmp / "state.json").load()
+        self.assertEqual(saved.symbol_params, {"symbol": "BTCINR"})
+
+    def test_an_imported_file_naming_an_unlisted_pair_is_refused(self):
+        """A file from another exchange must not silently set an unlisted pair."""
+        service = make_service(self.tmp)
+        service._symbols_fetcher = lambda: ["SOLINR", "BTCINR"]
+        service.refresh_symbols()
+        self.assertTrue(service.update_symbol_settings({"symbol": "SOLINR"})["ok"])
+
+        result = service.import_settings(
+            {"settings": {"symbol_settings": {"symbol": "DOGEINR"}}}
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("DOGEINR", result["message"])
+        self.assertEqual(service.snapshot()["symbol_settings"], {"symbol": "SOLINR"})
+
     def test_contract_list_feeds_the_picker_and_the_validator(self):
         """One fetch supplies both the picker's rows and the symbol validator."""
         service = make_service(self.tmp)

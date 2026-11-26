@@ -523,9 +523,19 @@ class BotService:
             "ladder_settings": values,
         }
 
-    def update_symbol_settings(self, updates: object) -> dict[str, Any]:
-        """Validate + persist the traded pair; it binds at the next start."""
-        if self.running:
+    def update_symbol_settings(
+        self, updates: object, *, from_import: bool = False
+    ) -> dict[str, Any]:
+        """Validate + persist the traded pair; it binds at the next start.
+
+        An imported settings file always carries the pair it was exported with,
+        so ``from_import=True`` saves it for the next start even while the bot
+        is running — refusing there would fail the whole import over one block
+        that is simply queued for later.  The running bot keeps trading its
+        CURRENT pair: only the saved value changes, so the dashboard never
+        claims a pair the live loop is not actually using.
+        """
+        if self.running and not from_import:
             return {
                 "ok": False,
                 "message": (
@@ -556,6 +566,25 @@ class BotService:
         except OSError as exc:
             state.symbol_params = previous_symbol
             return {"ok": False, "message": f"could not save the symbol: {exc}"}
+
+        if self.running:
+            # the live loop, its feed and its broker were all built around the
+            # current pair, so only the SAVED value changes here
+            LOGGER.info(
+                "trading pair saved as %s — it applies from the next start "
+                "(the running bot keeps %s)",
+                values["symbol"],
+                self.config.symbol,
+            )
+            return {
+                "ok": True,
+                "message": (
+                    f"saved — the next start trades {values['symbol']} "
+                    f"(the bot keeps {self.config.symbol} until it is restarted)"
+                ),
+                "symbol_settings": values,
+                "pending": True,
+            }
 
         apply_symbol_to_config(self.config, values)
 
@@ -727,7 +756,14 @@ class BotService:
         ):
             if key not in source:
                 continue
-            result = applier(source[key])
+            # the file's pair is SAVED for the next start, never a reason to
+            # reject the whole import while the bot is running
+            if key == "symbol_settings":
+                result = self.update_symbol_settings(
+                    source[key], from_import=True
+                )
+            else:
+                result = applier(source[key])
             if not result.get("ok"):
                 label = "strategy inputs" if key == "params" else key.replace("_", " ")
                 return {
