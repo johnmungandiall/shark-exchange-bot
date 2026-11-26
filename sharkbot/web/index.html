@@ -58,6 +58,11 @@
   .chip.run { background: #16351f; color: var(--green); border-color: #23552f; }
   .chip.stopped { background: #2c2c2c; color: var(--muted); border-color: #3a3a3a; }
   .spacer { flex: 1; }
+  .btn-group { display: flex; gap: 8px; }
+  .danger-zone { margin-left: 12px; padding-left: 16px; border-left: 1px solid var(--line); }
+  header.live-mode { border-bottom: 2px solid var(--red); background: #1e1214; }
+  .chip.ok { background: #16351f; color: var(--green); border-color: #23552f; }
+  .chip.err { background: #3d1717; color: #ff9a94; border-color: #5c2020; }
 
   .modeToggle {
     display: inline-flex;
@@ -99,12 +104,14 @@
   button.primary:hover:not(:disabled) { background: #2b7ef5; border-color: #2b7ef5; }
   button.danger { background: #8b2c28; border-color: #a83a35; color: #fff; }
   button.danger:hover:not(:disabled) { background: #a33631; }
+  button:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+  button.danger:focus-visible { outline-color: var(--red); }
 
   main {
     padding: 18px 20px 40px;
     display: grid;
     gap: 16px;
-    grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(330px, 100%), 1fr));
     max-width: 1500px;
     margin: 0 auto;
   }
@@ -158,6 +165,12 @@
   .banner.err { background: #3d1717; border-color: #5c2020; color: #ff9a94; }
   .banner.ok { background: #12261a; border-color: #1d4029; color: #56d364; }
   .banner:empty { display: none; }
+  #noticeBanner { margin: 12px 20px 0; padding: 10px 14px; }
+  dialog#confirmDialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; max-width: 400px; box-shadow: 0 16px 40px rgba(0,0,0,.6); }
+  dialog#confirmDialog::backdrop { background: rgba(0,0,0,.65); }
+  dialog#confirmDialog h3 { margin: 0 0 8px; font-size: 15px; }
+  dialog#confirmDialog p { margin: 0 0 16px; color: var(--muted); font-size: 13px; }
+  .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; }
 
   #log {
     background: #0a0d12;
@@ -307,20 +320,34 @@
 </head>
 <body>
 
-<header>
+<header id="topBar">
   <h1>Index Cross</h1>
   <span id="modeChip" class="chip stopped">—</span>
   <span id="runChip" class="chip stopped">stopped</span>
   <span id="symbolChip" class="chip" style="color:var(--muted)">SOLINR</span>
+  <span id="connChip" class="chip stopped">connecting</span>
   <span class="spacer"></span>
   <div class="modeToggle" id="modeToggle" role="group" aria-label="Trading mode">
     <button type="button" id="btnModePaper" class="active">Paper</button>
     <button type="button" id="btnModeLive">Live</button>
   </div>
-  <button type="button" id="btnStart" class="primary">Start (paper)</button>
-  <button type="button" id="btnStop" disabled>Stop</button>
-  <button type="button" id="btnClose" class="danger" disabled>Square off</button>
+  <div class="btn-group">
+    <button type="button" id="btnStart" class="primary">Start (paper)</button>
+    <button type="button" id="btnStop" disabled>Stop</button>
+  </div>
+  <div class="danger-zone">
+    <button type="button" id="btnClose" class="danger" disabled>Square off</button>
+  </div>
 </header>
+<div id="noticeBanner" class="banner" hidden role="alert"></div>
+<dialog id="confirmDialog">
+  <h3 id="confirmTitle"></h3>
+  <p id="confirmBody"></p>
+  <div class="dialog-actions">
+    <button type="button" id="confirmCancel">Cancel</button>
+    <button type="button" id="confirmOk" class="danger">Confirm</button>
+  </div>
+</dialog>
 
 <div id="warnBanner" class="banner err"
      style="margin:16px 20px 0;max-width:1500px;display:none"></div>
@@ -432,7 +459,7 @@
   </section>
 
   <section>
-    <h2>Target ladder</h2>
+    <h2>Target ladder settings</h2>
     <div id="ladderFields"></div>
     <button id="btnApplyLadderSettings" class="primary" style="width:100%">Apply ladder settings</button>
     <p class="note" id="ladderNote">
@@ -1016,10 +1043,46 @@ function drawChart() {
 }
 
 /* ------------------------------------------------------------------ actions */
+function setHeaderBusy(isBusy) {
+  document.querySelectorAll("header button").forEach((b) => {
+    b.classList.toggle("is-busy", isBusy);
+    if (isBusy) b.disabled = true;
+  });
+}
+
+function showNotice(kind, text) {
+  const el = $("noticeBanner");
+  if (!el) return;
+  el.className = "banner " + kind;
+  el.textContent = text;
+  el.hidden = false;
+}
+
+function askConfirm(title, body, okLabel, isDanger) {
+  return new Promise((resolve) => {
+    const dlg = $("confirmDialog");
+    if (!dlg) { resolve(true); return; }
+    $("confirmTitle").textContent = title;
+    $("confirmBody").textContent = body;
+    const okBtn = $("confirmOk");
+    okBtn.textContent = okLabel;
+    okBtn.className = isDanger ? "danger" : "primary";
+    const done = (val) => {
+      dlg.close();
+      resolve(val);
+    };
+    $("confirmCancel").onclick = () => done(false);
+    okBtn.onclick = () => done(true);
+    dlg.oncancel = () => done(false);
+    dlg.showModal();
+    $("confirmCancel").focus();
+  });
+}
+
 async function act(action, body, onOk) {
   if (busy) return;
   busy = true;
-  document.querySelectorAll("header button").forEach((b) => (b.disabled = true));
+  setHeaderBusy(true);
   try {
     const response = await fetch("/api/" + action, {
       method: "POST",
@@ -1028,13 +1091,12 @@ async function act(action, body, onOk) {
     });
     const payload = await response.json().catch(() => ({ ok: false, message: "bad response" }));
     if (!payload.ok) {
-      console.warn(action, payload.message);
-      alert("Could not " + action + ": " + (payload.message || "unknown error"));
+      showNotice("err", "Could not " + action + ": " + (payload.message || "unknown error"));
     } else if (onOk) {
       onOk();
     }
   } catch (err) {
-    alert("Request failed: " + err);
+    showNotice("err", "Request failed: " + (err && err.message ? err.message : err));
   } finally {
     busy = false;
     await refresh();
@@ -1048,6 +1110,8 @@ function setMode(mode) {
   $("btnModeLive").classList.toggle("active", selectedMode === "live");
   $("btnModeLive").classList.toggle("live", selectedMode === "live");
   $("btnStart").textContent = selectedMode === "live" ? "Start (live)" : "Start (paper)";
+  const bar = $("topBar");
+  if (bar) bar.classList.toggle("live-mode", selectedMode === "live");
 }
 $("btnModePaper").addEventListener("click", () => {
   if (document.body.dataset.running === "1") return;
@@ -1057,15 +1121,27 @@ $("btnModeLive").addEventListener("click", () => {
   if (document.body.dataset.running === "1") return;
   setMode("live");
 });
-$("btnStart").addEventListener("click", () => {
+$("btnStart").addEventListener("click", async () => {
   if (selectedMode === "live") {
-    if (!confirm("Start in LIVE mode?\n\nThis sends REAL orders with real money. Continue?")) return;
+    const ok = await askConfirm(
+      "Start LIVE trading?",
+      "This places real SOLINR futures orders with real funds.",
+      "Start LIVE",
+      true
+    );
+    if (!ok) return;
   }
   act("start", { live: selectedMode === "live" });
 });
 $("btnStop").addEventListener("click", () => act("stop", {}));
-$("btnClose").addEventListener("click", () => {
-  if (confirm("Square off the open position now?")) act("square-off", {});
+$("btnClose").addEventListener("click", async () => {
+  const ok = await askConfirm(
+    "Square off position?",
+    "Immediately market-closes the open SOLINR position.",
+    "Square off now",
+    true
+  );
+  if (ok) act("square-off", {});
 });
 
 /* --------------------------------------------------------- strategy inputs */
@@ -1293,21 +1369,41 @@ $("btnApplyLadderSettings").addEventListener("click", () => {
 });
 
 /* -------------------------------------------------------------------- poll */
+let pollTimer = null;
+let pollCtrl = null;
+let lastOkAt = 0;
+
 async function refresh() {
+  clearTimeout(pollTimer);
+  if (pollCtrl) pollCtrl.abort();
+  pollCtrl = new AbortController();
+  const timeout = setTimeout(() => pollCtrl.abort(), 4000);
+
   try {
-    const response = await fetch("/api/state", { cache: "no-store" });
+    const response = await fetch("/api/state", { cache: "no-store", signal: pollCtrl.signal });
     if (!response.ok) throw new Error("HTTP " + response.status);
-    render(await response.json());
+    const state = await response.json();
+    lastOkAt = Date.now();
+    const chip = $("connChip");
+    if (chip) { chip.className = "chip ok"; chip.textContent = "live"; }
+    render(state);
   } catch (err) {
-    const banner = $("posBanner");
-    banner.className = "banner err";
-    banner.textContent = "Dashboard lost contact with the bot process (" + err + ").";
+    if (err.name !== "AbortError") {
+      const age = lastOkAt ? Math.round((Date.now() - lastOkAt) / 1000) + "s ago" : "never";
+      const chip = $("connChip");
+      if (chip) { chip.className = "chip err"; chip.textContent = "offline (" + age + ")"; }
+      const banner = $("posBanner");
+      banner.className = "banner err";
+      banner.textContent = "Lost contact with bot (" + (err.message || err) + "). Data is stale.";
+    }
+  } finally {
+    clearTimeout(timeout);
+    pollTimer = setTimeout(refresh, 1500);
   }
 }
 
 initChart();
 refresh();
-setInterval(refresh, 1500);
 </script>
 </body>
 </html>
