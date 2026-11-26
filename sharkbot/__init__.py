@@ -15,5 +15,5 @@ Package layout:
 
 from __future__ import annotations
 
-__version__ = "1.0.0"
+__version__ = "1.0.20-preview"
 __all__ = ["__version__"]

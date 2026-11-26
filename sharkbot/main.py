@@ -302,9 +302,12 @@ def cmd_ui(
     from .service import BotService, MemoryLogHandler
     from .ui import UiServer
 
+    from . import __version__
+
     handler = MemoryLogHandler()
     handler.setLevel(logging.DEBUG)
     logging.getLogger().addHandler(handler)
+    LOGGER.info("sharkbot version %s", __version__)
 
     # A separate read-only client for the order history, so polling the
     # dashboard never touches the trading client's clock sync or rate budget.
