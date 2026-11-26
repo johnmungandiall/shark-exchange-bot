@@ -692,7 +692,7 @@ function render(data) {
   /* buttons */
   $("btnStart").disabled = running || busy;
   $("btnStop").disabled = !running || busy;
-  $("btnClose").disabled = busy;
+  $("btnClose").disabled = busy || !(bot && bot.position);
   $("btnModePaper").disabled = running || busy;
   $("btnModeLive").disabled = running || busy;
   $("btnApplySettings").disabled = busy;
