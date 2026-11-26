@@ -144,7 +144,6 @@ class Orchestrator:
         self.realised_pnl = self.state.realised_pnl
         if self.state.ladders_rung is not None:
             self.guards.ladder.rung = self.state.ladders_rung
-            self.guards.ladder._loss_recovery = self.state.ladders_loss_recovery
         self._apply_daily_reset()
 
         position = self.broker.open_position()
@@ -504,17 +503,24 @@ class Orchestrator:
         return (position.entry_price - price) / position.entry_price * notional
 
     def _ladder_triggered(self, price: float) -> bool:
-        """Fire when money in hand (realised + unrealised) reaches the rung."""
+        """Fire when money in hand (realised + unrealised) reaches the rung.
+
+        The rung is armed from the money in hand and the max-gap ceiling is
+        re-applied on EVERY poll, before the comparison -- exactly like the
+        reference ladder's ``capGap`` in ``refreshPnl``.  A losing cycle that
+        left the rung frozen at an old high is therefore pulled back down to
+        ``money in hand + max gap`` instead of asking for fresh profit that
+        covers the whole loss.
+        """
         ladder = self.guards.ladder
         if not ladder.enabled:
             return False
-        ladder.ensure_started(self.realised_pnl)
         position = self.broker.open_position()
-        if position is None:
-            return False
-        unrealised = self._position_pnl(position, price)
+        unrealised = None if position is None else self._position_pnl(position, price)
         total = self.realised_pnl + (unrealised or 0.0)
-        if not ladder.reached(total):
+        ladder.ensure_started(total)
+        ladder.cap_gap(total)
+        if position is None or not ladder.reached(total):
             return False
         LOGGER.info(
             "target ladder rung %.2f reached (total %.2f, realised %.2f) — squaring off",
@@ -590,7 +596,6 @@ class Orchestrator:
             return
         self.state.engine = self.engine.snapshot()
         self.state.ladders_rung = self.guards.ladder.rung
-        self.state.ladders_loss_recovery = self.guards.ladder._loss_recovery
         self.state.realised_pnl = self.realised_pnl
         self.state.updated_at = now
         try:

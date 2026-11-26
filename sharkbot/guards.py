@@ -197,9 +197,19 @@ class AdverseStop:
 class TargetLadder:
     """Book the profit, then restart the hunt one step higher.
 
-    ``next = money in hand + step``; a loss closes at ``step + loss`` to
-    recover it first.  With ``max_gap`` enabled the rung is capped at
-    ``max_gap`` -- it never exceeds it.
+    The rules are the reference Index Cross ladder's, so both projects behave
+    identically:
+
+    * **next rung = money in hand + step.**  The level is measured FROM the
+      money actually banked, so every rung has to earn a fresh step and a rung
+      can never already be beaten.  The Global Target is never read here.
+    * **max gap is a CEILING measured from the money in hand** -- the rung is
+      pulled down to at most ``pnl + max_gap``.  It is re-applied on every poll
+      and only ever moves the rung DOWN, so it shortens a runaway target and
+      can never make one fire earlier than the step alone would.
+
+    Reported case this exists for: PnL -266.50 with a 500 max gap gives a next
+    rung of 233.50 -- not 500 (an absolute cap) and not 1491 (a frozen high).
     """
 
     enabled: bool = True
@@ -210,31 +220,48 @@ class TargetLadder:
     pending_restart: bool = False
     seed_ticks: int = 3
     _seeded: int = 0
-    _loss_recovery: bool = False
 
-    def ensure_started(self, pnl: float) -> float | None:
-        if not self.enabled or self.step <= 0:
+    def ensure_started(self, pnl: float | None) -> float | None:
+        """Arm the first rung at ``money in hand + step``.
+
+        Arming from the money in hand (not from an absolute ``step``) is what
+        makes "a rung is already beaten" impossible by construction.
+        """
+        if not self.enabled or not math.isfinite(self.step) or self.step <= 0:
             return None
         if self.rung is None:
-            self.rung = float(self.step)
-        # A rung that sits unreachably high (the account went deep negative, or
-        # the step was lowered after the rung was set) must be re-anchored to
-        # ``pnl + step``, otherwise ``reached()`` can never be true and the
-        # ladder deadlocks -- it never fires, so the rung is never re-based.
-        # A loss-recovery rung is intentionally ABOVE ``pnl + step``, so it is
-        # re-anchored to the recovery level ``step + loss`` instead.
-        if _readable(pnl):
-            realised = float(pnl)
-            if self._loss_recovery and realised < 0:
-                floor = self.step - realised
-            else:
-                floor = realised + self.step
-            if self.rung > floor:
-                LOGGER.info(
-                    "ladder rung re-anchored to pnl+%.0f (was %.0f)", self.step, self.rung
-                )
-                self.rung = floor
+            if not _readable(pnl):
+                return None
+            self.rung = float(pnl) + self.step
         return self.rung
+
+    def cap_gap(self, pnl: float | None) -> float | None:
+        """Pull the rung down so it never sits more than ``max_gap`` above the
+        money in hand.
+
+        Mirrors the reference ``capGap`` rule: it only ever moves the rung
+        DOWN (a rung already inside the ceiling is left byte-for-byte alone),
+        so a cap can never fire a target earlier than the step would.  Returns
+        ``None`` when nothing had to change.
+        """
+        if not self.enabled or not self.max_gap_enabled:
+            return None
+        if not math.isfinite(self.max_gap) or self.max_gap <= 0:
+            return None  # a blank / 0 amount is "not configured": nothing to cap by
+        if self.rung is None or not _readable(pnl):
+            return None
+        ceiling = float(pnl) + self.max_gap
+        if self.rung <= ceiling:
+            return None
+        LOGGER.info(
+            "ladder rung capped at %.2f (money in hand %.2f + max gap %.0f); was %.2f",
+            ceiling,
+            float(pnl),
+            self.max_gap,
+            self.rung,
+        )
+        self.rung = ceiling
+        return ceiling
 
     def reached(self, pnl: float | None) -> bool:
         if not self.enabled or self.step <= 0 or self.rung is None:
@@ -255,20 +282,21 @@ class TargetLadder:
             )
             return self.rung
         base = float(pnl)
-        if base < 0:
-            # closed at a loss: recover it before the next profit step
-            # (loss 60 + step 100 -> rung 160)
-            nxt = self.step - base
-            self._loss_recovery = True
-        else:
-            nxt = base + self.step
-            self._loss_recovery = False
-        if self.max_gap_enabled and self.max_gap > 0 and nxt > self.max_gap:
-            LOGGER.info(
-                "ladder rung capped at max gap %.0f (was %.0f)", self.max_gap, nxt
+        # EVERY rung is measured from the money actually in hand -- a winning
+        # cycle and a losing one are armed the same way, so a loss never leaves
+        # the next target stranded far above the account (the max-gap ceiling
+        # below trims whatever is left of that) and a rung that is already
+        # beaten is impossible by construction.
+        nxt = base + self.step
+        if not math.isfinite(nxt) or nxt <= base:
+            LOGGER.warning(
+                "target ladder: step %.2f did not move the rung; keeping %.2f",
+                self.step,
+                self.rung,
             )
-            nxt = self.max_gap
+            return self.rung
         self.rung = nxt
+        self.cap_gap(base)
         self.pending_restart = True
         self._seeded = 0
         LOGGER.info("target ladder: next rung at %.2f", self.rung)

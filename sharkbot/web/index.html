@@ -537,7 +537,9 @@
   <div id="ladderFields"></div>
   <p class="note" id="ladderNote">
     Books profit at each rung (realised + unrealised) and restarts one step
-    higher. Max gap caps the next rung itself: it never exceeds this value.
+    higher: next rung = money in hand + step. Max gap is a ceiling measured from
+    the money in hand, so a losing cycle never leaves the next target far above
+    the account.
   </p>
   <div class="btn-group" style="margin-top:14px">
     <button id="btnApplySettings" class="primary">Apply all settings</button>
@@ -1459,9 +1461,9 @@ const LADDER_SPECS = [
   { name: "step", label: "Step (target)", unit: "INR", min: 1, max: 1e9, step: 1, kind: "number",
     help: "Each rung = money in hand + step." },
   { name: "max_gap_enabled", label: "Max gap", unit: "", min: null, max: null, step: null, kind: "select",
-    help: "On = cap the next rung at the Max gap value." },
-  { name: "max_gap", label: "Max gap value", unit: "INR", min: 0.01, max: 1e9, step: 1, kind: "number",
-    help: "Rung is capped at max gap, never above it." },
+    help: "On = keep the next rung at most this far above the money in hand." },
+  { name: "max_gap", label: "Max gap value", unit: "INR", min: 0, max: 1e9, step: 1, kind: "number",
+    help: "Ceiling: next rung ≤ money in hand + this. 0 = not configured." },
   { name: "seed_ticks", label: "Seed ticks", unit: "ticks", min: 1, max: 1000, step: 1, kind: "number",
     help: "Distinct ticks after a rung before a new line may form." },
 ];

@@ -72,6 +72,28 @@ LIVE=false
 `EXCHANGE_URL` points at the website; the bot uses
 `https://api.sharkexchange.in` for the API unless `API_BASE_URL` is set.
 
+### Target ladder and max gap
+
+The ladder rules are the reference Index Cross implementation's, rule for rule:
+
+- **Next rung = money in hand + step.** Every rung is armed from the PnL
+  actually banked (realised + unrealised), so each rung has to earn a fresh
+  step and a rung can never already be beaten. A losing cycle is armed the same
+  way — the old "recover the whole loss first" rung is gone.
+- **Max gap is a CEILING measured from the money in hand**, not an absolute
+  number: the rung is pulled down to at most `money in hand + max gap`, and it
+  is re-checked on every price poll before the trigger is compared. It only
+  ever moves the rung DOWN, so it shortens a runaway target and can never make
+  one fire earlier than the step alone would. A blank or `0` amount is
+  "not configured" (a no-op), and the switch is independent of the ladder's own.
+
+Example: PnL `-266.50` with a `500` max gap gives `Next 233.50` — not `500`
+(an absolute cap) and not `1491` (a rung frozen at an old high).
+
+The dashboard's **Target ladder settings** panel edits all five values live
+(`enabled`, `step`, `max_gap_enabled`, `max_gap`, `seed_ticks`) and persists
+them to the state file, so the next start keeps them.
+
 The dashboard Settings can also change the traded pair (`symbol`) from the
 listed contracts — it binds at the next start, so pick it while the bot is
 stopped.
