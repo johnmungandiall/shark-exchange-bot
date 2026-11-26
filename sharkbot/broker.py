@@ -22,6 +22,7 @@ import logging
 import math
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import ROUND_DOWN, Decimal
 from typing import Any, Callable
 
@@ -144,6 +145,41 @@ def _to_int(value: Any, default: int) -> int:
         return int(float(value))
     except (TypeError, ValueError):
         return default
+
+
+def _record_epoch(record: dict[str, Any]) -> float | None:
+    """When a position record settled, in epoch seconds (``None`` = unknown).
+
+    The exchange answers epoch milliseconds in some builds and an ISO-8601
+    string in others, so both shapes are accepted and anything unreadable
+    stays ``None`` instead of being guessed into the current time.
+    """
+    for key in ("updatedTime", "closeTime", "closedTime", "createdTime"):
+        raw = record.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, (int, float)):
+            number = float(raw)
+        else:
+            text = str(raw).strip()
+            if not text:
+                continue
+            try:
+                number = float(text)
+            except ValueError:
+                number = math.nan
+            if not math.isfinite(number):
+                try:
+                    return datetime.fromisoformat(
+                        text.replace("Z", "+00:00")
+                    ).timestamp()
+                except ValueError:
+                    continue
+        if not math.isfinite(number):
+            continue
+        # milliseconds since the epoch are ~1e12; seconds are ~1e9
+        return number / 1000.0 if abs(number) > 1e11 else number
+    return None
 
 
 def floor_to_step(value: float, precision: int) -> float:
@@ -464,6 +500,92 @@ class Broker:
         except SharkError as exc:
             raise BrokerError(f"exchange rejected the closing order: {exc}") from exc
         return self._await_flat()
+
+    # ------------------------------------------------------------ realised
+    @staticmethod
+    def _realised_of(record: dict[str, Any]) -> float | None:
+        """The settled result the exchange booked for one closed position."""
+        for key in ("realizedProfit", "realisedProfit", "realizedPnl", "realisedPnl"):
+            value = _to_float(record.get(key), math.nan)
+            if math.isfinite(value):
+                return value
+        return None
+
+    def realised_pnl_for(
+        self,
+        position_id: str,
+        *,
+        symbol: str | None = None,
+        timeout: float = 8.0,
+        interval: float = 0.5,
+    ) -> float | None:
+        """The exchange's own realised P&L for a position we just closed.
+
+        A CLOSED record appears only once the exchange has settled the close,
+        so this polls briefly instead of accepting the empty list it gets in
+        the first moment.  ``None`` means "not known yet" — never zero, and
+        never a number derived from a price or a balance.
+        """
+        if not position_id:
+            return None
+        symbol = (symbol or self.symbol).upper()
+        deadline = self.clock() + timeout
+        while True:
+            try:
+                records = self.client.positions("CLOSED", symbol)
+            except SharkError as exc:
+                LOGGER.warning("closed-position history unavailable: %s", exc)
+                return None
+            for record in records:
+                if not isinstance(record, dict):
+                    continue
+                record_id = str(
+                    record.get("positionId") or record.get("id") or ""
+                )
+                if record_id != position_id:
+                    continue
+                realised = self._realised_of(record)
+                if realised is not None:
+                    return realised
+            if self.clock() >= deadline:
+                LOGGER.warning(
+                    "no settled result for position %s after %.1fs — the P&L for "
+                    "this trade stays unknown rather than guessed",
+                    position_id,
+                    timeout,
+                )
+                return None
+            self.sleep(interval)
+
+    def closed_realised_pnl(
+        self, *, since_ts: float | None = None, symbol: str | None = None
+    ) -> tuple[float, int] | None:
+        """Sum of the exchange's realised results, plus how many trades.
+
+        ``None`` means the history could not be read — the caller must keep
+        its current figure instead of treating an unreadable book as zero.
+        """
+        symbol = (symbol or self.symbol).upper()
+        try:
+            records = self.client.closed_positions(symbol)
+        except SharkError as exc:
+            LOGGER.warning("closed-position history unavailable: %s", exc)
+            return None
+        total = 0.0
+        counted = 0
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            if since_ts is not None:
+                settled_at = _record_epoch(record)
+                if settled_at is not None and settled_at < since_ts:
+                    continue
+            realised = self._realised_of(record)
+            if realised is None:
+                continue
+            total += realised
+            counted += 1
+        return total, counted
 
     def scan_positions(self) -> tuple[list[Position], int]:
         """Every open position the account holds, plus how many were unreadable.

@@ -474,6 +474,96 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(bot.describe()["stop_square_off"], "squared off")
 
 
+class LiveRealisedPnlTests(unittest.TestCase):
+    """LIVE realised P&L must come from the exchange, never from an estimate."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _enter(self, bot, feed, clock):
+        bot.bootstrap()
+        feed.push(1000.0)
+        bot.cycle()
+        feed.push(1001.0)
+        clock.advance(1)
+        bot.cycle()
+
+    def test_the_exchange_result_is_what_gets_booked(self):
+        bot, feed, clock, broker, _ = build(self.tmp, live=True)
+        seen = {}
+
+        def settled(position_id, symbol=None):
+            seen["position_id"] = position_id
+            return 42.5
+
+        broker.realised_pnl_for = settled  # type: ignore[assignment]
+        broker.closed_realised_pnl = lambda **_: (42.5, 1)  # type: ignore[assignment]
+        self._enter(bot, feed, clock)
+        position = broker.open_position()
+        self.assertIsNotNone(position)
+
+        feed.push(999.0)  # a price move that must NOT decide the P&L
+        clock.advance(1)
+        bot.cycle()
+
+        self.assertEqual(seen["position_id"], position.position_id)
+        self.assertAlmostEqual(bot.realised_pnl, 42.5)
+        self.assertEqual(bot.trades, 1)
+
+    def test_an_unsettled_close_does_not_invent_a_number(self):
+        bot, feed, clock, broker, _ = build(self.tmp, live=True)
+        broker.realised_pnl_for = lambda *_a, **_k: None  # type: ignore[assignment]
+        broker.closed_realised_pnl = lambda **_: None  # type: ignore[assignment]
+        self._enter(bot, feed, clock)
+
+        feed.push(999.0)
+        clock.advance(1)
+        bot.cycle()
+
+        # the price fell, but a price move is not a realised result
+        self.assertEqual(bot.realised_pnl, 0.0)
+        self.assertEqual(bot.trades, 0)
+
+    def test_the_running_total_is_replaced_by_the_exchange_total(self):
+        bot, feed, clock, broker, _ = build(self.tmp, live=True)
+        bot.bootstrap()
+        bot.realised_pnl = 500.0  # a stale local tally
+        bot.trades = 9
+        broker.closed_realised_pnl = lambda **_: (-120.25, 3)  # type: ignore[assignment]
+
+        bot._reconcile_realised()  # noqa: SLF001 - the reconciliation itself
+
+        self.assertAlmostEqual(bot.realised_pnl, -120.25)
+        self.assertEqual(bot.trades, 3)
+        self.assertAlmostEqual(bot.state.realised_pnl, -120.25)
+
+    def test_an_unreadable_history_keeps_the_last_known_total(self):
+        bot, feed, clock, broker, _ = build(self.tmp, live=True)
+        bot.bootstrap()
+        bot.realised_pnl = -75.0
+        broker.closed_realised_pnl = lambda **_: None  # type: ignore[assignment]
+
+        bot._reconcile_realised()  # noqa: SLF001
+
+        self.assertEqual(bot.realised_pnl, -75.0)
+
+    def test_paper_mode_still_scores_the_simulated_fill(self):
+        bot, feed, clock, broker, _ = build(self.tmp, live=False)
+        self._enter(bot, feed, clock)  # entered LONG at 1001 on qty 1.0
+        feed.push(1000.0)  # the base line returns -> the strategy exits
+        clock.advance(1)
+        result = bot.cycle()
+
+        self.assertIn("closed", result.action or "")
+        # qty 1.0 entered at 1001 and closed at 1000 is exactly -1.00 INR
+        self.assertAlmostEqual(bot.realised_pnl, -1.0)
+        self.assertEqual(bot.trades, 1)
+
+
 class StateStoreTests(unittest.TestCase):
     def test_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:

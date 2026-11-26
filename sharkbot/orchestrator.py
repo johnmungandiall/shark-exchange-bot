@@ -106,7 +106,6 @@ class Orchestrator:
         self._busy = False
         self._close_attempts = 0
         self._close_not_before = 0.0
-        self._wallet_before_entry: float | None = None
         self._started_at = self.clock()
         self._last_save = 0.0
         self._pending_restart = False
@@ -151,6 +150,9 @@ class Orchestrator:
         if self.state.ladders_rung is not None:
             self.guards.ladder.rung = self.state.ladders_rung
         self._apply_daily_reset()
+        # the saved counter can be stale or zero (a restart, a day boundary, a
+        # trade the Stop sweep closed) — the exchange's settled history wins
+        self._reconcile_realised()
 
         position = self.broker.open_position()
         believed_open = self.engine.side is not Side.NONE
@@ -405,7 +407,6 @@ class Orchestrator:
                 if not self.broker.close("switching side"):
                     self.engine.reset()
                     return "close-failed"
-            self._wallet_before_entry = self.broker.available_balance()
             position = self.broker.open(side, price)
             self.state.believed_open_side = (
                 Side.CALL.value if side == "LONG" else Side.PUT.value
@@ -466,8 +467,15 @@ class Orchestrator:
         return f"closed ({reason})"
 
     def _record_result(self, position: Position, price: float | None, reason: str) -> None:
-        pnl = self._trade_pnl(position, price)
-        if pnl is not None:
+        pnl = self._settle_pnl(position, price)
+        if pnl is None:
+            LOGGER.error(
+                "the exchange has not settled the result of %s %s yet — realised P&L "
+                "keeps its last known value instead of a guessed one",
+                position.side,
+                position.position_id or "(no id)",
+            )
+        else:
             self.realised_pnl += pnl
             self.trades += 1
             self.state.realised_pnl = self.realised_pnl
@@ -475,15 +483,30 @@ class Orchestrator:
                 f"CLOSE {position.side} {position.quantity} ({reason}) "
                 f"pnl {_money(pnl)} — total {_money(self.realised_pnl)}"
             )
+        self._reconcile_realised()
         self._apply_daily_reset()
 
-    def _trade_pnl(self, position: Position, price: float | None) -> float | None:
-        """Realised PnL: wallet delta when available, else the price move."""
-        after = self.broker.available_balance()
-        if self._wallet_before_entry is not None and after is not None:
-            delta = after - self._wallet_before_entry
-            self._wallet_before_entry = None
-            return delta
+    def _settle_pnl(self, position: Position, price: float | None) -> float | None:
+        """One closed trade's result.
+
+        LIVE: the exchange's own ``realizedProfit`` for that position — the only
+        figure that is a realised result rather than an estimate.  PAPER: the
+        simulated fill's price move, which is exact for a paper account.
+        """
+        if self.live:
+            reader = getattr(self.broker, "realised_pnl_for", None)
+            if callable(reader):
+                return reader(position.position_id, symbol=position.symbol)
+            LOGGER.warning(
+                "this broker cannot report a settled result — the P&L for %s stays "
+                "unknown",
+                position.position_id or "(no id)",
+            )
+            return None
+        return self._price_move_pnl(position, price)
+
+    def _price_move_pnl(self, position: Position, price: float | None) -> float | None:
+        """PAPER result from the simulated fill, never used for a live trade."""
         mark = price if price is not None else self._last_mark
         if mark is None or not math.isfinite(mark) or mark <= 0:
             return None
@@ -491,6 +514,48 @@ class Orchestrator:
         if position.side == "LONG":
             return (mark - position.entry_price) / position.entry_price * notional
         return (position.entry_price - mark) / position.entry_price * notional
+
+    def _reconcile_realised(self) -> None:
+        """Replace the running tally with the exchange's own settled total.
+
+        A counter kept only in memory drifts: a restart zeroes it, a trade
+        closed by the Stop sweep never reaches it, and a day boundary cuts it.
+        Reading the exchange's closed-position history makes the dashboard show
+        what the account actually banked.  An unreadable history leaves the
+        current figure exactly as it is — unknown is never zero.
+        """
+        if not self.live:
+            return
+        reader = getattr(self.broker, "closed_realised_pnl", None)
+        if not callable(reader):
+            return
+        try:
+            settled = reader(since_ts=self._day_start_epoch())
+        except Exception as exc:  # noqa: BLE001 - reporting must never stop trading
+            LOGGER.warning("could not reconcile realised P&L with the exchange: %s", exc)
+            return
+        if settled is None:
+            return
+        total, count = settled
+        if abs(total - self.realised_pnl) > 0.01 or count != self.trades:
+            LOGGER.info(
+                "realised P&L taken from the exchange: %s over %d trade(s) "
+                "(the local tally said %s over %d)",
+                _money(total),
+                count,
+                _money(self.realised_pnl),
+                self.trades,
+            )
+        self.realised_pnl = total
+        self.trades = count
+        self.state.realised_pnl = total
+
+    def _day_start_epoch(self) -> float:
+        """Local midnight of the current trading day, in epoch seconds."""
+        start = datetime.fromtimestamp(self.clock()).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        return start.timestamp()
 
     # -------------------------------------------------------------- guards
     def _adverse_stop_triggered(self, price: float) -> bool:
