@@ -369,6 +369,13 @@
   <span id="runChip" class="chip stopped">stopped</span>
   <span id="symbolChip" class="chip" style="color:var(--muted)">SOLINR</span>
   <span id="connChip" class="chip stopped">connecting</span>
+  <span class="chip" id="walChip" title="Wallet">
+    <span class="k">Bal</span> <span class="v mono" id="walBalance">—</span>
+    <span aria-hidden="true"> · </span> <span class="k">W/draw</span> <span class="v mono" id="walWithdraw">—</span>
+    <span aria-hidden="true"> · </span> <span class="k">Locked</span> <span class="v mono" id="walLocked">—</span>
+    <span aria-hidden="true"> · </span> <span class="k">uPnL</span> <span class="v mono" id="walPnl">—</span>
+  </span>
+  <span class="chip err" id="walNote" style="display:none" role="alert"></span>
   <span class="spacer"></span>
   <div class="modeToggle" id="modeToggle" role="group" aria-label="Trading mode">
     <button type="button" id="btnModePaper" class="active">Paper</button>
@@ -436,16 +443,7 @@
     </div>
   </section>
 
-  <section style="order:5">
-    <h2>Wallet</h2>
-    <div class="grid" style="margin-top:12px">
-      <span class="k">Balance</span><span class="v mono" id="walBalance">—</span>
-      <span class="k">Withdrawable</span><span class="v mono" id="walWithdraw">—</span>
-      <span class="k">Locked</span><span class="v mono" id="walLocked">—</span>
-      <span class="k">Unrealised PnL</span><span class="v mono" id="walPnl">—</span>
-    </div>
-    <p class="note" id="walNote" style="display:none"></p>
-  </section>
+
 
   <section style="order:3">
     <h2>Position</h2>
