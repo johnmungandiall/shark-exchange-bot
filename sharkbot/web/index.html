@@ -183,33 +183,42 @@
   /* Contract picker — the trading pair is chosen by LOOKING at the contracts
      (name, leverage, last price, 24h change) instead of reading a bare list of
      ticker symbols in a dropdown. */
+  /* A grid of cards, NOT a scrollable list: a second scroll area inside a
+     scrolling dialog traps the wheel and hides rows behind a scrollbar nobody
+     notices.  Nine contracts fit in two columns without any scrolling. */
   .picker {
-    max-height: 320px;
-    overflow-y: auto;
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    background: #0a0d12;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+    gap: 8px;
   }
   .picker .pick {
     display: grid;
-    grid-template-columns: 1fr auto auto auto;
+    grid-template-columns: 1fr auto;
+    grid-template-areas: "sym lev" "price chg";
     align-items: center;
-    gap: 12px;
+    gap: 2px 10px;
     width: 100%;
     text-align: left;
-    padding: 9px 12px;
-    border: none;
-    border-bottom: 1px solid #1e2530;
-    border-radius: 0;
-    background: transparent;
+    padding: 9px 11px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #0d1219;
     color: var(--text);
     font-weight: 500;
     cursor: pointer;
   }
-  .picker .pick:last-child { border-bottom: none; }
-  .picker .pick:hover:not(:disabled) { background: #161c26; }
-  .picker .pick.sel { background: #16304f; box-shadow: inset 2px 0 0 var(--blue); }
+  .picker .pick:hover:not(:disabled) { background: #161c26; border-color: #3a4453; }
+  .picker .pick.sel {
+    background: #16304f;
+    border-color: var(--blue);
+    box-shadow: inset 0 0 0 1px var(--blue);
+  }
+  .picker .pick:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
   .picker .pick[hidden] { display: none; }
+  .picker .p-sym { grid-area: sym; min-width: 0; }
+  .picker .p-lev { grid-area: lev; justify-self: end; }
+  .picker .p-price { grid-area: price; }
+  .picker .p-chg { grid-area: chg; justify-self: end; }
   .picker .p-sym { min-width: 0; }
   .picker .p-code { display: block; font-weight: 700; font-size: 13px; }
   .picker .p-name {
@@ -400,6 +409,31 @@
     border-color: var(--blue);
     box-shadow: 0 0 0 2px rgba(88, 166, 255, .18);
   }
+  /* a <select> must look like the inputs beside it, or the dialog reads as
+     half-built: same box, same height, same focus ring */
+  .pfield select {
+    width: 100%;
+    font: inherit;
+    font-size: 13.5px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: #0a0d12;
+    color: var(--text);
+    appearance: none;
+    background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+                      linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+    background-position: calc(100% - 17px) calc(50% + 1px), calc(100% - 12px) calc(50% + 1px);
+    background-size: 5px 5px, 5px 5px;
+    background-repeat: no-repeat;
+    padding-right: 32px;
+  }
+  .pfield select:focus {
+    outline: none;
+    border-color: var(--blue);
+    box-shadow: 0 0 0 2px rgba(88, 166, 255, .18);
+  }
+  .pfield select:disabled { opacity: .5; }
   .pfield input:disabled { opacity: .5; }
   .phelp {
     display: block;
@@ -441,21 +475,74 @@
   body.live button.primary { background: #8b2c28; border-color: #a83a35; }
   body.live button.primary:hover:not(:disabled) { background: #a33631; }
   body.live .modeToggle button.active { background: #4a1d1d; color: var(--red); }
+  /* Settings dialog — a fixed header and a fixed action bar around ONE
+     scrolling body.  Nothing that must be pressed can scroll out of reach,
+     and the contract list is not a second scroll area inside the first. */
+  /* A <dialog> is display:none until it is opened — setting `display:flex` on
+     the base rule would paint a CLOSED dialog inline in the page.  The flex
+     layout therefore hangs off [open] only. */
   #settingsDialog {
     background: var(--panel); color: var(--text);
+    border: 1px solid var(--line); border-radius: 12px;
+    padding: 0; overflow: hidden;
+    width: min(720px, 94vw); max-height: 88vh;
+    box-shadow: 0 24px 60px rgba(0,0,0,.65);
+    flex-direction: column;
+  }
+  #settingsDialog[open] { display: flex; }
+  #settingsDialog::backdrop { background: rgba(0,0,0,.7); }
+  .settings-head {
+    display: flex; align-items: center; gap: 12px;
+    padding: 14px 18px; border-bottom: 1px solid var(--line);
+    background: var(--panel-2); flex: 0 0 auto;
+  }
+  .settings-head h2 {
+    margin: 0; font-size: 14px; letter-spacing: .3px;
+    text-transform: none; color: var(--text); font-weight: 700;
+  }
+  .settings-head .spacer { flex: 1; }
+  .settings-head .sub { font-size: 11.5px; color: var(--muted); }
+  .ghost {
+    background: transparent; border-color: transparent; color: var(--muted);
+    font-size: 16px; line-height: 1; padding: 4px 9px;
+  }
+  .ghost:hover:not(:disabled) { background: #242c3a; color: var(--text); }
+  .settings-body {
+    flex: 1 1 auto; overflow-y: auto; overscroll-behavior: contain;
+    padding: 16px 18px 4px;
+  }
+  .sgroup {
     border: 1px solid var(--line); border-radius: 10px;
-    padding: 18px 20px;
-    width: min(640px, 94vw); max-height: 86vh; overflow-y: auto;
-    box-shadow: 0 16px 40px rgba(0,0,0,.6);
+    background: var(--bg); padding: 14px 16px 16px; margin-bottom: 14px;
   }
-  #settingsDialog::backdrop { background: rgba(0,0,0,.65); }
-  .settings-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
-  .settings-head h2 { margin: 0; }
-  .settings-lock { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .sgroup > h3 {
+    margin: 0 0 12px; padding: 0; border: none;
+    font-size: 11px; letter-spacing: .8px; text-transform: uppercase;
+    color: var(--muted); font-weight: 700;
+  }
+  .sgroup .note { margin: 12px 0 0; font-size: 11.5px; }
+  /* numeric fields sit two to a row so the dialog is short enough to scan */
+  .fgrid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 16px;
+  }
+  .fgrid .pfield { margin-bottom: 0; }
+  .fgrid .pfield.wide { grid-column: 1 / -1; }
+  @media (max-width: 560px) {
+    .fgrid { grid-template-columns: minmax(0, 1fr); }
+  }
   .settings-foot {
-    display: flex; align-items: center; gap: 10px;
-    margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line);
+    flex: 0 0 auto; display: flex; align-items: center; gap: 10px;
+    padding: 12px 18px; border-top: 1px solid var(--line);
+    background: var(--panel-2);
   }
+  .settings-foot .sstatus {
+    font-size: 12px; color: var(--muted); min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .settings-foot .sstatus.ok { color: var(--green); }
+  .settings-foot .sstatus.err { color: var(--red); }
+  .settings-foot .sstatus.warn { color: var(--amber); }
   .warn-badge { display: inline-block; background: #3a2d0d; border: 1px solid #57430f; color: #e3b341; font-size: 11.5px; padding: 2px 8px; border-radius: 999px; }
   #tickStatus.stale { color: var(--amber); }
   #tickStatus { color: var(--muted); }
@@ -632,45 +719,62 @@
   </section>
 </main>
 
-<dialog id="settingsDialog">
+<dialog id="settingsDialog" aria-labelledby="settingsTitle">
   <div class="settings-head">
-    <h2>Settings</h2>
-  </div>
-  <h3>Strategy inputs</h3>
-  <div id="paramFields"></div>
-  <p class="note" id="paramNote">
-    Breakout distance decides where entries trigger; trailing decides how far
-    the Base Line follows price in a trade.
-  </p>
-  <h3>Symbol / market</h3>
-  <div id="symbolFields"></div>
-  <p class="note" id="symbolNote">
-    The pair binds when the bot starts — stop the bot, pick a pair, then
-    start again.
-  </p>
-  <h3>Order settings</h3>
-  <div id="orderFields"></div>
-  <p class="note" id="orderNote">
-    Leverage and margin mode apply best when no position is open; sizing uses
-    them from the next order.
-  </p>
-  <h3>Target ladder settings</h3>
-  <div id="ladderFields"></div>
-  <p class="note" id="ladderNote">
-    Books profit at each rung (realised + unrealised) and restarts one step
-    higher: next rung = money in hand + step. Max gap is a ceiling measured from
-    the money in hand, so a losing cycle never leaves the next target far above
-    the account.
-  </p>
-  <div class="btn-group" style="margin-top:14px">
-    <button id="btnApplySettings" class="primary">Apply all settings</button>
-    <button type="button" id="btnExport">Export settings</button>
-    <button type="button" id="btnImport">Import settings</button>
-    <input type="file" id="importFile" accept="application/json,.json" style="display:none">
-  </div>
-  <div class="settings-foot">
+    <h2 id="settingsTitle">Settings</h2>
+    <span class="sub">Applies without a restart</span>
     <span class="spacer"></span>
-    <button type="button" id="btnCloseSettings" class="primary">Close</button>
+    <button type="button" class="ghost" id="btnCloseSettingsTop"
+            aria-label="Close settings" title="Close (Esc)">&times;</button>
+  </div>
+
+  <div class="settings-body">
+    <div class="sgroup">
+      <h3>Strategy inputs</h3>
+      <div id="paramFields" class="fgrid"></div>
+      <p class="note" id="paramNote">
+        Breakout distance decides where entries trigger; trailing decides how far
+        the Base Line follows price in a trade.
+      </p>
+    </div>
+
+    <div class="sgroup">
+      <h3>Trading pair</h3>
+      <div id="symbolFields"></div>
+      <p class="note" id="symbolNote">
+        The pair binds when the bot starts — stop the bot, pick a pair, then
+        start again.
+      </p>
+    </div>
+
+    <div class="sgroup">
+      <h3>Order settings</h3>
+      <div id="orderFields" class="fgrid"></div>
+      <p class="note" id="orderNote">
+        Leverage and margin mode apply best when no position is open; sizing uses
+        them from the next order.
+      </p>
+    </div>
+
+    <div class="sgroup">
+      <h3>Target ladder</h3>
+      <div id="ladderFields" class="fgrid"></div>
+      <p class="note" id="ladderNote">
+        Books profit at each rung (realised + unrealised) and restarts one step
+        higher: next rung = money in hand + step. Max gap is a ceiling measured
+        from the money in hand, so a losing cycle never leaves the next target
+        far above the account.
+      </p>
+    </div>
+  </div>
+
+  <div class="settings-foot">
+    <span class="sstatus" id="settingsStatus" role="status" aria-live="polite"></span>
+    <span class="spacer"></span>
+    <button type="button" id="btnImport">Import…</button>
+    <button type="button" id="btnExport">Export</button>
+    <button type="button" id="btnApplySettings" class="primary">Apply</button>
+    <input type="file" id="importFile" accept="application/json,.json" style="display:none">
   </div>
 </dialog>
 
@@ -688,7 +792,6 @@ let selectedMode = "paper";
 let modeSyncedFromServer = false;
 let currentState = null;
 let lastTickAt = 0;
-let settingsLocked = true;
 
 /* ---------------------------------------------------------------- helpers */
 function fmtPrice(value) {
@@ -1265,6 +1368,18 @@ function setHeaderBusy(isBusy) {
   });
 }
 
+/* Every failure must land where the operator is LOOKING.  The page banner sits
+   behind the modal backdrop, so inside the dialog the message goes to the
+   dialog's own footer instead of vanishing behind an overlay. */
+function reportFailure(text) {
+  const dialog = $("settingsDialog");
+  if (dialog && dialog.open && $("settingsStatus")) {
+    showSettingsStatus("err", text);
+    return;
+  }
+  showNotice("err", text);
+}
+
 function showNotice(kind, text) {
   const el = $("noticeBanner");
   if (!el) return;
@@ -1320,12 +1435,12 @@ async function act(action, body, onOk) {
     });
     const payload = await response.json().catch(() => ({ ok: false, message: "bad response" }));
     if (!payload.ok) {
-      showNotice("err", "Could not " + action + ": " + (payload.message || "unknown error"));
+      reportFailure("Could not " + action + ": " + (payload.message || "unknown error"));
     } else if (onOk) {
       onOk(payload);
     }
   } catch (err) {
-    showNotice("err", "Request failed: " + (err && err.message ? err.message : err));
+    reportFailure("Request failed: " + (err && err.message ? err.message : err));
   } finally {
     busy = false;
     await refresh();
@@ -1410,10 +1525,12 @@ function exportSettings() {
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    showNotice("ok", "Settings exported.");
+    showSettingsStatus("ok", "Exported " + a.download);
   };
   run().catch((err) =>
-    showNotice("err", "Export failed: " + (err && err.message ? err.message : err))
+    showSettingsStatus(
+      "err", "Export failed: " + (err && err.message ? err.message : err)
+    )
   );
 }
 
@@ -1431,15 +1548,19 @@ function importSettings(file) {
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
       throw new Error("the file does not contain a settings object");
     }
+    showSettingsStatus("", "Importing…");
     act("import", payload, () => {
       dirtyParams.clear();
       dirtyOrder.clear();
       dirtyLadder.clear();
       dirtySymbol.clear();
+      showSettingsStatus("ok", "Imported " + (file.name || "the settings file"));
     });
   };
   run().catch((err) =>
-    showNotice("err", "Import failed: " + (err && err.message ? err.message : err))
+    showSettingsStatus(
+      "err", "Import failed: " + (err && err.message ? err.message : err)
+    )
   );
 }
 
@@ -1452,10 +1573,26 @@ $("importFile").addEventListener("change", (e) => {
 });
 
 /* ------------------------------------------------------- settings dialog */
-$("btnOpenSettings").addEventListener("click", () => {
-  $("settingsDialog").showModal();
-});
-$("btnCloseSettings").addEventListener("click", () => $("settingsDialog").close());
+/* Feedback for anything done INSIDE the dialog is written INTO the dialog's
+   own footer.  showNotice() paints the page banner behind the overlay, so a
+   rejected Apply used to look like nothing happened at all. */
+function showSettingsStatus(kind, text) {
+  const el = $("settingsStatus");
+  if (!el) return;
+  el.className = "sstatus" + (kind ? " " + kind : "");
+  el.textContent = text || "";
+}
+
+function openSettings() {
+  const dialog = $("settingsDialog");
+  if (!dialog) return;
+  showSettingsStatus("", "");
+  if (!dialog.open) dialog.showModal();
+}
+
+$("btnOpenSettings").addEventListener("click", openSettings);
+$("btnCloseSettingsTop").addEventListener("click", () => $("settingsDialog").close());
+$("settingsDialog").addEventListener("close", () => showSettingsStatus("", ""));
 
 /* --------------------------------------------------------- strategy inputs */
 let paramSpecs = [];
@@ -1942,7 +2079,10 @@ $("btnApplySettings").addEventListener("click", async () => {
   if (busy || !paramSpecs.length) return;
   const collected = [collectParams(), collectOrder(), collectLadder(), collectSymbol()];
   for (const part of collected) {
-    if (part.error) { alert("Please fill in " + part.error + "."); return; }
+    if (part.error) {
+      showSettingsStatus("err", "Please fill in " + part.error + ".");
+      return;
+    }
   }
   const changes = changedLines(collected);
   const body = changes.length
@@ -1960,6 +2100,7 @@ $("btnApplySettings").addEventListener("click", async () => {
     dirtyOrder.clear();
     dirtyLadder.clear();
     dirtySymbol.clear();
+    showSettingsStatus("ok", "Applied — the bot uses these now.");
   });
 });
 
