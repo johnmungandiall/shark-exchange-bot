@@ -544,8 +544,6 @@
     <input type="file" id="importFile" accept="application/json,.json" style="display:none">
   </div>
   <div class="settings-foot">
-    <span id="lockChip" class="chip stopped">locked</span>
-    <button type="button" id="btnLockSettings">Unlock</button>
     <span class="spacer"></span>
     <button type="button" id="btnCloseSettings" class="primary">Close</button>
   </div>
@@ -1248,15 +1246,8 @@ $("btnStop").addEventListener("click", async () => {
   }
   act("stop", {});
 });
-$("btnClose").addEventListener("click", async () => {
-  const ok = await askConfirm(
-    "Square off position?",
-    "This market-closes the open position. Type OUT to confirm.",
-    "Square off now",
-    true,
-    "OUT"
-  );
-  if (ok) act("square-off", {});
+$("btnClose").addEventListener("click", () => {
+  act("square-off", {});
 });
 
 /* ---------------------------------------------------- import / export */
@@ -1316,27 +1307,10 @@ $("importFile").addEventListener("change", (e) => {
 });
 
 /* ------------------------------------------------------- settings dialog */
-function setSettingsLocked(locked) {
-  document.querySelectorAll('#settingsDialog input:not(#importFile), #settingsDialog select').forEach((el) => {
-    el.disabled = locked;
-  });
-  const chip = $("lockChip");
-  if (chip) {
-    chip.textContent = locked ? "locked" : "unlocked";
-    chip.className = "chip " + (locked ? "stopped" : "ok");
-  }
-  const btn = $("btnLockSettings");
-  if (btn) btn.textContent = locked ? "Unlock" : "Lock";
-}
 $("btnOpenSettings").addEventListener("click", () => {
-  setSettingsLocked(true);
   $("settingsDialog").showModal();
 });
 $("btnCloseSettings").addEventListener("click", () => $("settingsDialog").close());
-$("btnLockSettings").addEventListener("click", () => {
-  const current = $("lockChip").textContent === "locked";
-  setSettingsLocked(!current);
-});
 
 /* --------------------------------------------------------- strategy inputs */
 let paramSpecs = [];
