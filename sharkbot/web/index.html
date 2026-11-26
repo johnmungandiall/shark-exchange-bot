@@ -345,6 +345,10 @@
   .settings-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
   .settings-head h2 { margin: 0; }
   .settings-lock { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .settings-foot {
+    display: flex; align-items: center; gap: 10px;
+    margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line);
+  }
   .warn-badge { display: inline-block; background: #3a2d0d; border: 1px solid #57430f; color: #e3b341; font-size: 11.5px; padding: 2px 8px; border-radius: 999px; }
   #tickStatus.stale { color: var(--amber); }
   #tickStatus { color: var(--muted); }
@@ -514,11 +518,6 @@
 <dialog id="settingsDialog">
   <div class="settings-head">
     <h2>Settings</h2>
-    <button type="button" id="btnCloseSettings" class="primary">Close</button>
-  </div>
-  <div class="settings-lock">
-    <span id="lockChip" class="chip stopped">locked</span>
-    <button type="button" id="btnLockSettings">Unlock</button>
   </div>
   <h3>Strategy inputs</h3>
   <div id="paramFields"></div>
@@ -543,6 +542,12 @@
     <button type="button" id="btnExport">Export settings</button>
     <button type="button" id="btnImport">Import settings</button>
     <input type="file" id="importFile" accept="application/json,.json" style="display:none">
+  </div>
+  <div class="settings-foot">
+    <span id="lockChip" class="chip stopped">locked</span>
+    <button type="button" id="btnLockSettings">Unlock</button>
+    <span class="spacer"></span>
+    <button type="button" id="btnCloseSettings" class="primary">Close</button>
   </div>
 </dialog>
 
