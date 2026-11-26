@@ -693,6 +693,7 @@ function render(data) {
   $("btnExport").disabled = busy;
   $("btnImport").disabled = busy;
   $("btnResetPnl").disabled = live || busy;
+  $("btnOpenSettings").disabled = busy;
   renderParams(data);
   renderOrderSettings(data);
   renderLadderSettings(data);
