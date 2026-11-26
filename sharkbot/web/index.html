@@ -292,6 +292,7 @@
     border: 1px solid var(--line);
     border-radius: 8px;
     background: #0a0d12;
+    min-width: 0;
     overflow: hidden;
   }
   #priceChart { display: block; width: 100%; height: 280px; }
@@ -783,25 +784,72 @@ function cssVar(name) {
 
 function initChart() {
   chartCanvas = $("priceChart");
-  if (!chartCanvas) return;
+  if (!chartCanvas || !chartCanvas.parentElement) return;
   chartCtx = chartCanvas.getContext("2d");
-  if (typeof ResizeObserver !== "undefined") {
-    new ResizeObserver(() => { sizeChart(); drawChart(); }).observe(chartCanvas.parentElement);
-  } else {
-    window.addEventListener("resize", () => { sizeChart(); drawChart(); });
-  }
+  if (!chartCtx) return;
   sizeChart();
   drawChart();
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => scheduleChartResize()).observe(chartCanvas.parentElement);
+  } else {
+    window.addEventListener("resize", () => scheduleChartResize());
+  }
 }
 
 function sizeChart() {
   if (!chartCanvas || !chartCanvas.parentElement || !chartCtx) return;
   const wrap = chartCanvas.parentElement;
-  const dpr = window.devicePixelRatio || 1;
   chartW = Math.max(50, Math.floor(wrap.getBoundingClientRect().width));
+  chartTargetW = chartW;
+  applyCanvasSize();
+}
+
+/* Push the canvas backing store to match the current chartW / chartH. */
+function applyCanvasSize() {
+  if (!chartCanvas || !chartCtx) return;
+  const dpr = window.devicePixelRatio || 1;
+  chartCanvas.style.width = `${chartW}px`;
+  chartCanvas.style.height = `${chartH}px`;
   chartCanvas.width = Math.round(chartW * dpr);
   chartCanvas.height = Math.round(chartH * dpr);
   chartCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+/* Animate the chart to its new width so a shrink/grow flows instead of snapping. */
+let chartTargetW = 0;
+let chartRAF = 0;
+function scheduleChartResize() {
+  if (!chartCanvas || !chartCanvas.parentElement) return;
+  const target = Math.max(50, Math.floor(chartCanvas.parentElement.getBoundingClientRect().width));
+  if (target === chartTargetW) return;
+  chartTargetW = target;
+  if (chartRAF) { cancelAnimationFrame(chartRAF); chartRAF = 0; }
+  if (chartW === chartTargetW) return;
+
+  const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (reducedMotion) {
+    chartW = chartTargetW;
+    applyCanvasSize();
+    drawChart();
+    return;
+  }
+
+  const from = chartW;
+  const dur = 280;
+  const start = performance.now();
+  const step = (now) => {
+    const t = Math.max(0, Math.min(1, (now - start) / dur));
+    const eased = 1 - Math.pow(1 - t, 3); // ease-out cubic
+    chartW = t < 1 ? from + (chartTargetW - from) * eased : chartTargetW;
+    applyCanvasSize();
+    drawChart();
+    if (t < 1) {
+      chartRAF = requestAnimationFrame(step);
+    } else {
+      chartRAF = 0;
+    }
+  };
+  chartRAF = requestAnimationFrame(step);
 }
 
 function buildLegend() {
