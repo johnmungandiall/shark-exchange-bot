@@ -131,6 +131,17 @@
     margin: 0 0 12px;
     font-weight: 700;
   }
+  section h3 {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: .8px;
+    color: var(--text);
+    margin: 20px 0 10px;
+    font-weight: 700;
+    border-top: 1px solid var(--line);
+    padding-top: 14px;
+  }
+  section h3:first-of-type { border-top: none; padding-top: 0; margin-top: 0; }
   .grid { display: grid; grid-template-columns: 1fr auto; gap: 7px 14px; }
   .grid .k { color: var(--muted); font-size: 13px; }
   .grid .v { font-variant-numeric: tabular-nums; font-weight: 600; text-align: right; }
@@ -444,33 +455,30 @@
   </section>
 
   <section>
-    <h2>Strategy inputs</h2>
+    <h2>Settings</h2>
+
+    <h3>Strategy inputs</h3>
     <div id="paramFields"></div>
-    <button id="btnApplyParams" class="primary" style="width:100%">Apply inputs</button>
     <p class="note" id="paramNote">
       Breakout distance decides where entries trigger; trailing decides how far
       the Base Line follows price in a trade.
     </p>
-  </section>
 
-  <section>
-    <h2>Order settings</h2>
+    <h3>Order settings</h3>
     <div id="orderFields"></div>
-    <button id="btnApplyOrderSettings" class="primary" style="width:100%">Apply order settings</button>
     <p class="note" id="orderNote">
       Leverage and margin mode apply best when no position is open; sizing uses
       them from the next order.
     </p>
-  </section>
 
-  <section>
-    <h2>Target ladder settings</h2>
+    <h3>Target ladder settings</h3>
     <div id="ladderFields"></div>
-    <button id="btnApplyLadderSettings" class="primary" style="width:100%">Apply ladder settings</button>
     <p class="note" id="ladderNote">
       Books profit at each rung (realised + unrealised) and restarts one step
       higher. Max gap caps how far the next rung may sit above money in hand.
     </p>
+
+    <button id="btnApplySettings" class="primary" style="width:100%">Apply all settings</button>
   </section>
 
   <section class="wide">
@@ -619,8 +627,7 @@ function render(data) {
   $("btnClose").disabled = busy;
   $("btnModePaper").disabled = running || busy;
   $("btnModeLive").disabled = running || busy;
-  $("btnApplyParams").disabled = busy;
-  $("btnApplyLadderSettings").disabled = busy;
+  $("btnApplySettings").disabled = busy;
   $("btnExport").disabled = busy;
   $("btnImport").disabled = busy;
   renderParams(data);
@@ -1256,22 +1263,16 @@ function renderParams(data) {
   }
 }
 
-$("btnApplyParams").addEventListener("click", () => {
-  if (busy || !paramSpecs.length) return;
+function collectParams() {
   const body = {};
-  let missing = null;
-  paramSpecs.forEach((spec) => {
+  for (const spec of paramSpecs) {
     const input = $("p_" + spec.name);
     const raw = input ? input.value.trim() : "";
-    if (raw === "") missing = spec.label;
+    if (raw === "") return { error: spec.label };
     body[spec.name] = raw;
-  });
-  if (missing) {
-    alert("Please fill in " + missing + ".");
-    return;
   }
-  act("params", body, () => dirtyParams.clear());
-});
+  return { body };
+}
 
 /* ------------------------------------------------------- order settings */
 const ORDER_SPECS = [
@@ -1329,29 +1330,20 @@ function renderOrderSettings(data) {
   });
 }
 
-$("btnApplyOrderSettings").addEventListener("click", () => {
-  if (busy) return;
+function collectOrder() {
   const body = {};
-  let missing = null;
-  ORDER_SPECS.forEach((spec) => {
+  for (const spec of ORDER_SPECS) {
     const el = $("o_" + spec.name);
-    if (spec.kind === "select") {
-      body[spec.name] = el ? el.value : "";
-      return;
-    }
+    if (spec.kind === "select") { body[spec.name] = el ? el.value : ""; continue; }
     const raw = el ? el.value.trim() : "";
     if (raw === "") {
-      if (spec.name === "fixed_quantity") { body[spec.name] = ""; return; }
-      missing = spec.label;
+      if (spec.name === "fixed_quantity") { body[spec.name] = ""; continue; }
+      return { error: spec.label };
     }
     body[spec.name] = raw;
-  });
-  if (missing) {
-    alert("Please fill in " + missing + ".");
-    return;
   }
-  act("order-settings", body, () => dirtyOrder.clear());
-});
+  return { body };
+}
 
 /* ------------------------------------------------------- ladder settings */
 const LADDER_SPECS = [
@@ -1410,25 +1402,33 @@ function renderLadderSettings(data) {
   });
 }
 
-$("btnApplyLadderSettings").addEventListener("click", () => {
-  if (busy) return;
+function collectLadder() {
   const body = {};
-  let missing = null;
-  LADDER_SPECS.forEach((spec) => {
+  for (const spec of LADDER_SPECS) {
     const el = $("l_" + spec.name);
-    if (spec.kind === "select") {
-      body[spec.name] = el ? el.value : "";
-      return;
-    }
+    if (spec.kind === "select") { body[spec.name] = el ? el.value : ""; continue; }
     const raw = el ? el.value.trim() : "";
-    if (raw === "") { missing = spec.label; return; }
+    if (raw === "") return { error: spec.label };
     body[spec.name] = raw;
-  });
-  if (missing) {
-    alert("Please fill in " + missing + ".");
-    return;
   }
-  act("ladder-settings", body, () => dirtyLadder.clear());
+  return { body };
+}
+
+$("btnApplySettings").addEventListener("click", () => {
+  if (busy || !paramSpecs.length) return;
+  const collected = [collectParams(), collectOrder(), collectLadder()];
+  for (const part of collected) {
+    if (part.error) { alert("Please fill in " + part.error + "."); return; }
+  }
+  act("import", {
+    params: collected[0].body,
+    order_settings: collected[1].body,
+    ladder_settings: collected[2].body,
+  }, () => {
+    dirtyParams.clear();
+    dirtyOrder.clear();
+    dirtyLadder.clear();
+  });
 });
 
 /* -------------------------------------------------------------------- poll */
