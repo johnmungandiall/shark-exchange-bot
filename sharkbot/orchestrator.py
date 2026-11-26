@@ -144,6 +144,7 @@ class Orchestrator:
         self.realised_pnl = self.state.realised_pnl
         if self.state.ladders_rung is not None:
             self.guards.ladder.rung = self.state.ladders_rung
+            self.guards.ladder._loss_recovery = self.state.ladders_loss_recovery
         self._apply_daily_reset()
 
         position = self.broker.open_position()
@@ -589,6 +590,7 @@ class Orchestrator:
             return
         self.state.engine = self.engine.snapshot()
         self.state.ladders_rung = self.guards.ladder.rung
+        self.state.ladders_loss_recovery = self.guards.ladder._loss_recovery
         self.state.realised_pnl = self.realised_pnl
         self.state.updated_at = now
         try:

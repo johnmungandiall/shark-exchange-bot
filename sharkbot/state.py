@@ -28,6 +28,7 @@ class BotState:
     order_params: dict[str, Any] | None = None
     ladder_params: dict[str, Any] | None = None
     ladders_rung: float | None = None
+    ladders_loss_recovery: bool = False
     believed_open_side: str | None = None
     believed_quantity: float | None = None
     realised_pnl: float = 0.0
@@ -42,6 +43,7 @@ class BotState:
             "order_params": self.order_params,
             "ladder_params": self.ladder_params,
             "ladder_rung": self.ladders_rung,
+            "ladder_loss_recovery": self.ladders_loss_recovery,
             "believed_open_side": self.believed_open_side,
             "believed_quantity": self.believed_quantity,
             "realised_pnl": self.realised_pnl,
@@ -67,6 +69,7 @@ class BotState:
             order_params=_opt_dict(payload.get("order_params")),
             ladder_params=_opt_dict(payload.get("ladder_params")),
             ladders_rung=_opt_float(payload.get("ladder_rung")),
+            ladders_loss_recovery=bool(payload.get("ladder_loss_recovery") or False),
             believed_open_side=payload.get("believed_open_side"),
             believed_quantity=_opt_float(payload.get("believed_quantity")),
             realised_pnl=float(payload.get("realised_pnl") or 0.0),

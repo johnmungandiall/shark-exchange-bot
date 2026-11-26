@@ -152,20 +152,63 @@ class TargetLadderTests(unittest.TestCase):
         self.assertEqual(ladder.on_square_off(200.0), 400.0)
         self.assertEqual(ladder.on_square_off(410.0), 610.0)
 
-    def test_max_gap_caps_the_rung_and_never_lifts_it(self):
-        # with step 200 and max_gap 400 the cap cannot bind ...
-        loose = TargetLadder(
+    def test_loss_recovery_target_is_step_plus_loss(self):
+        ladder = TargetLadder(enabled=True, step=200.0, max_gap_enabled=False)
+        ladder.ensure_started(0.0)
+        self.assertEqual(ladder.on_square_off(-60.0), 260.0)  # 60 + 200
+        self.assertEqual(ladder.on_square_off(-200.0), 400.0)
+        self.assertEqual(ladder.on_square_off(200.0), 400.0)  # profit unchanged
+
+    def test_max_gap_caps_the_rung_to_itself(self):
+        # loss recovery 300 + step 200 = 500 -> capped at max_gap 400
+        ladder = TargetLadder(
             enabled=True, step=200.0, max_gap_enabled=True, max_gap=400.0
         )
-        loose.ensure_started(0.0)
-        self.assertEqual(loose.on_square_off(1000.0), 1200.0)  # money + step
-        # ... but a step larger than the gap is pulled back down to money + gap
+        ladder.ensure_started(0.0)
+        self.assertEqual(ladder.on_square_off(-300.0), 400.0)
+        # profit money + step = 1200 -> also capped at 400
+        self.assertEqual(ladder.on_square_off(1000.0), 400.0)
+        # doc example: step 100, max_gap 120, loss 60 -> computed 160 -> 120
         tight = TargetLadder(
-            enabled=True, step=500.0, max_gap_enabled=True, max_gap=200.0
+            enabled=True, step=100.0, max_gap_enabled=True, max_gap=120.0
         )
         tight.ensure_started(0.0)
-        self.assertEqual(tight.on_square_off(1000.0), 1200.0)
-        self.assertEqual(tight.on_square_off(1500.0), 1700.0)
+        self.assertEqual(tight.on_square_off(-60.0), 120.0)
+        # max gap disabled -> no cap at all
+        free = TargetLadder(enabled=True, step=200.0, max_gap_enabled=False)
+        free.ensure_started(0.0)
+        self.assertEqual(free.on_square_off(-300.0), 500.0)
+
+    def test_loss_recovery_rung_survives_ensure_started(self):
+        # a recovery rung sits above pnl + step on purpose; the re-anchor must
+        # not drag it back down to pnl + step on the next cycle
+        ladder = TargetLadder(enabled=True, step=200.0, max_gap_enabled=False)
+        ladder.ensure_started(0.0)
+        self.assertEqual(ladder.on_square_off(-60.0), 260.0)
+        self.assertEqual(ladder.ensure_started(-60.0), 260.0)  # not 140
+        # once the recovery is banked, the flag clears and the normal re-anchor
+        # (pnl + step) applies again
+        self.assertEqual(ladder.on_square_off(300.0), 500.0)
+        self.assertFalse(ladder._loss_recovery)
+        self.assertEqual(ladder.ensure_started(-400.0), -200.0)
+
+    def test_capped_recovery_rung_survives_ensure_started(self):
+        ladder = TargetLadder(
+            enabled=True, step=100.0, max_gap_enabled=True, max_gap=120.0
+        )
+        ladder.ensure_started(0.0)
+        self.assertEqual(ladder.on_square_off(-60.0), 120.0)  # capped
+        self.assertEqual(ladder.ensure_started(-60.0), 120.0)  # stays capped
+
+    def test_unreadable_pnl_never_advances_the_rung(self):
+        ladder = TargetLadder(enabled=True, step=200.0, max_gap_enabled=False)
+        ladder.ensure_started(0.0)
+        ladder.on_square_off(300.0)
+        self.assertEqual(ladder.rung, 500.0)
+        for junk in (None, float("nan"), "abc"):
+            self.assertEqual(ladder.on_square_off(junk), 500.0)
+        self.assertTrue(ladder.pending_restart)
+        self.assertEqual(ladder.rung, 500.0)
 
     def test_unreadable_pnl_never_reaches_the_rung(self):
         ladder = TargetLadder(enabled=True, step=200.0)
