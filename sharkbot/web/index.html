@@ -59,6 +59,45 @@
   .chip.stopped { background: #2c2c2c; color: var(--muted); border-color: #3a3a3a; }
   .spacer { flex: 1; }
   .btn-group { display: flex; gap: 8px; }
+
+  /* quick order inputs in the top ribbon */
+  .ribbon {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 5px 10px 5px 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #12161d;
+  }
+  .ribbon .rfields { display: flex; align-items: center; gap: 10px; }
+  .ribbon .rfield { display: flex; flex-direction: column; gap: 2px; }
+  .ribbon .rlabel {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: .5px;
+    text-transform: uppercase;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .ribbon input {
+    width: 92px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+    padding: 4px 7px;
+    border-radius: 5px;
+    border: 1px solid var(--line);
+    background: #0a0d12;
+    color: var(--text);
+  }
+  .ribbon input:focus {
+    outline: none;
+    border-color: var(--blue);
+    box-shadow: 0 0 0 2px rgba(88, 166, 255, .18);
+  }
+  .ribbon input:disabled { opacity: .5; }
+  .ribbon button { padding: 6px 11px; font-size: 12px; }
   .danger-zone { margin-left: 12px; padding-left: 16px; border-left: 1px solid var(--line); }
   header.live-mode { border-bottom: 2px solid var(--red); background: #1e1214; }
   .chip.ok { background: #16351f; color: var(--green); border-color: #23552f; }
@@ -369,6 +408,11 @@
     <span aria-hidden="true"> · </span> <span class="k">uPnL</span> <span class="v mono" id="walPnl">—</span>
   </span>
   <span class="chip err" id="walNote" style="display:none" role="alert"></span>
+  <div class="ribbon" id="ribbon"
+       title="Quick order sizing — applied at once, no need to open Settings">
+    <div class="rfields" id="ribbonInputs"></div>
+    <button type="button" id="btnRibbonApply" class="primary">Apply</button>
+  </div>
   <span class="spacer"></span>
   <div class="modeToggle" id="modeToggle" role="group" aria-label="Trading mode">
     <button type="button" id="btnModePaper" class="active">Paper</button>
@@ -706,6 +750,7 @@ function render(data) {
   $("btnOpenSettings").disabled = busy;
   renderParams(data);
   renderOrderSettings(data);
+  renderRibbon(data);
   renderLadderSettings(data);
   renderSymbolSettings(data);
   renderOrders(data);
@@ -1436,6 +1481,111 @@ function renderOrderSettings(data) {
         el.value = (value === null || value === undefined) ? "" : value;
       }
     }
+  });
+}
+
+/* ------------------------------------------- quick order inputs (top ribbon)
+   Leverage, margin per trade and fixed quantity are the three numbers that
+get typed most often, so they also live in the header: edit and press Apply
+(Enter works too) without opening the Settings dialog. The margin MODE is not
+shown here -- it is carried over unchanged from the current settings, because
+the order-settings update is always a complete set. */
+const RIBBON_SPECS = [
+  { name: "leverage", label: "Leverage (x)", min: 1, max: 100, step: 1,
+    help: "Buying power per margin rupee (1-100)." },
+  { name: "margin_per_trade_inr", label: "Margin / trade (INR)", min: 0, max: 1e9, step: 1,
+    help: "Margin budget for every entry, unless a fixed quantity is set." },
+  { name: "fixed_quantity", label: "Fixed qty", min: 0, max: 1500, step: 0.01,
+    optional: true, help: "Optional override. Empty = size by margin." },
+];
+let ribbonBuilt = false;
+const dirtyRibbon = new Set();
+
+function buildRibbon() {
+  const box = $("ribbonInputs");
+  if (!box || ribbonBuilt) return;
+  box.innerHTML = RIBBON_SPECS.map((spec) =>
+    `<label class="rfield" title="${escapeHtml(spec.help || "")}">` +
+      `<span class="rlabel">${escapeHtml(spec.label)}</span>` +
+      `<input type="number" id="r_${spec.name}" step="${spec.step}" ` +
+        `min="${spec.min}" max="${spec.max}" inputmode="decimal" ` +
+        `placeholder="${spec.optional ? "auto" : ""}" autocomplete="off">` +
+    `</label>`
+  ).join("");
+  box.querySelectorAll("input").forEach((el) => {
+    el.addEventListener("input", () => dirtyRibbon.add(el.id.replace(/^r_/, "")));
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); applyRibbon(); }
+    });
+  });
+  const btn = $("btnRibbonApply");
+  if (btn) btn.addEventListener("click", () => applyRibbon());
+  ribbonBuilt = true;
+}
+
+function renderRibbon(data) {
+  buildRibbon();
+  const values = data.order_settings || {};
+  RIBBON_SPECS.forEach((spec) => {
+    const el = $("r_" + spec.name);
+    if (!el) return;
+    // never overwrite what the user is typing or has typed but not applied
+    if (document.activeElement !== el && !dirtyRibbon.has(spec.name)) {
+      const value = values[spec.name];
+      el.value = (value === null || value === undefined) ? "" : value;
+    }
+    el.disabled = busy;
+  });
+  const btn = $("btnRibbonApply");
+  if (btn) btn.disabled = busy;
+}
+
+function fmtRibbonValue(value) {
+  if (value === null || value === undefined || value === "") return "auto";
+  return String(value);
+}
+
+async function applyRibbon() {
+  if (busy) return;
+  buildRibbon();
+  const prev = (currentState && currentState.order_settings) || {};
+  // the order-settings update is a complete set, so keep the current mode
+  const body = { margin_mode: String(prev.margin_mode || "ISOLATED").toUpperCase() };
+  for (const spec of RIBBON_SPECS) {
+    const el = $("r_" + spec.name);
+    if (!el) { showNotice("err", "The quick inputs are not ready yet."); return; }
+    const raw = el.value.trim();
+    if (raw === "") {
+      if (spec.optional) { body[spec.name] = ""; continue; }  // blank qty = size by margin
+      showNotice("err", "Please fill in " + spec.label + ".");
+      el.focus();
+      return;
+    }
+    body[spec.name] = raw;
+  }
+
+  const lines = [];
+  RIBBON_SPECS.forEach((spec) => {
+    const before = fmtRibbonValue(prev[spec.name]);
+    const after = fmtRibbonValue(body[spec.name]);
+    if (before !== after) lines.push(spec.label + ": " + before + " → " + after);
+  });
+  if (!lines.length) {
+    showNotice("ok", "Nothing changed — the quick inputs already match.");
+    return;
+  }
+  const live = !!(currentState && currentState.bot && currentState.bot.mode === "LIVE");
+  const ok = await askConfirm(
+    live ? "Apply quick sizing while LIVE?" : "Apply quick sizing?",
+    "These values will change:\n" + lines.join("\n") +
+      (live ? "\n\nThe bot is LIVE — the next real order uses them." : ""),
+    "Apply",
+    live
+  );
+  if (!ok) return;
+  act("order-settings", body, () => {
+    dirtyRibbon.clear();
+    showNotice("ok", "Quick sizing applied — the next order uses it.");
   });
 }
 
