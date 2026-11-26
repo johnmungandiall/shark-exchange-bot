@@ -253,6 +253,34 @@ class BotService:
             "message": "position closed" if settled else "close did not settle",
         }
 
+    def reset_pnl(self) -> dict[str, Any]:
+        """Zero the realised PnL, trade count and ladder rung — PAPER mode only."""
+        orchestrator = self._orchestrator
+        live = (
+            orchestrator.live
+            if orchestrator is not None
+            else (self.started_live or self.config.live)
+        )
+        if live:
+            return {"ok": False, "message": "reset is only available in PAPER mode"}
+        store = StateStore(self.config.state_file)
+        state = store.load()
+        state.realised_pnl = 0.0
+        state.ladders_rung = None
+        try:
+            store.save(state)
+        except OSError as exc:
+            return {"ok": False, "message": f"could not save the P&L reset: {exc}"}
+        if orchestrator is not None:
+            orchestrator.realised_pnl = 0.0
+            orchestrator.trades = 0
+            orchestrator.state.realised_pnl = 0.0
+            orchestrator.state.ladders_rung = None
+            orchestrator.guards.ladder.rung = None
+            orchestrator.log("P&L reset in PAPER mode")
+        LOGGER.info("P&L reset in PAPER mode")
+        return {"ok": True, "message": "P&L reset to 0"}
+
     def update_params(self, updates: object) -> dict[str, Any]:
         """Change the breakout / trailing inputs, live or for the next start."""
         orchestrator = self._orchestrator

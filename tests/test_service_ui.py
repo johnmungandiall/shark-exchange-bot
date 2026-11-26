@@ -179,6 +179,28 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(result["ok"], result.get("message"))
         self.assertIn("flat", result["message"].lower())
 
+    def test_reset_pnl_zeroes_saved_pl_in_paper_mode(self):
+        from sharkbot.state import StateStore
+
+        service = make_service(self.tmp)
+        store = StateStore(service.config.state_file)
+        state = store.load()
+        state.realised_pnl = -1234.56
+        state.ladders_rung = 500.0
+        store.save(state)
+        result = service.reset_pnl()
+        self.assertTrue(result["ok"], result.get("message"))
+        fresh = store.load()
+        self.assertEqual(fresh.realised_pnl, 0.0)
+        self.assertIsNone(fresh.ladders_rung)
+
+    def test_reset_pnl_is_rejected_in_live_mode(self):
+        service = make_service(self.tmp)
+        service.config.live = True
+        result = service.reset_pnl()
+        self.assertFalse(result["ok"])
+        self.assertIn("PAPER", result["message"])
+
     def test_a_builder_failure_is_reported_not_raised(self):
         config = make_config(self.tmp)
 

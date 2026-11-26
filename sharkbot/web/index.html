@@ -327,13 +327,6 @@
   body.live button.primary { background: #8b2c28; border-color: #a83a35; }
   body.live button.primary:hover:not(:disabled) { background: #a33631; }
   body.live .modeToggle button.active { background: #4a1d1d; color: var(--red); }
-  #liveBar {
-    position: fixed; left: 0; right: 0; bottom: 0;
-    background: #4a1d1d; color: #ff9a94;
-    text-align: center; font-weight: 800; letter-spacing: 1.5px;
-    padding: 10px; font-size: 13px; border-top: 2px solid var(--red);
-    z-index: 90;
-  }
   #settingsDialog {
     background: var(--panel); color: var(--text);
     border: 1px solid var(--line); border-radius: 10px;
@@ -392,7 +385,6 @@
     <button type="button" id="btnClose" class="danger" disabled>Square off</button>
   </div>
 </header>
-<div id="liveBar" hidden>⚠ LIVE — REAL ORDERS</div>
 <div id="noticeBanner" class="banner" hidden role="alert"></div>
 <dialog id="confirmDialog">
   <h3 id="confirmTitle"></h3>
@@ -440,6 +432,12 @@
       <span class="k">Bot fills (API)</span><span class="v mono" id="ordersPlaced" title="orders the bot placed, as the exchange recorded them">0</span>
       <span class="k">Cycles</span><span class="v mono" id="cycles">0</span>
       <span class="k">Uptime</span><span class="v mono" id="uptime">—</span>
+    </div>
+    <div class="btn-group" style="margin-top:12px">
+      <button type="button" id="btnResetPnl"
+              title="Paper mode only — zeroes the realised P&L, trade count and ladder rung">
+        Reset P&L
+      </button>
     </div>
   </section>
 
@@ -683,8 +681,6 @@ function render(data) {
   setText("symbolChip", cfg.symbol || "—");
 
   document.body.classList.toggle("live", live);
-  const liveBar = $("liveBar");
-  if (liveBar) liveBar.hidden = !live;
   document.title = live ? "⚠ LIVE — Index Cross" : "Index Cross";
 
   /* buttons */
@@ -696,6 +692,7 @@ function render(data) {
   $("btnApplySettings").disabled = busy;
   $("btnExport").disabled = busy;
   $("btnImport").disabled = busy;
+  $("btnResetPnl").disabled = live || busy;
   renderParams(data);
   renderOrderSettings(data);
   renderLadderSettings(data);
@@ -1246,6 +1243,9 @@ $("btnStop").addEventListener("click", async () => {
 });
 $("btnClose").addEventListener("click", () => {
   act("square-off", {});
+});
+$("btnResetPnl").addEventListener("click", () => {
+  act("reset-pnl", {});
 });
 
 /* ---------------------------------------------------- import / export */

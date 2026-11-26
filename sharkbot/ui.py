@@ -110,6 +110,8 @@ class UiServer:
             return self.service.stop()
         if name == "square-off":
             return self.service.square_off()
+        if name == "reset-pnl":
+            return self.service.reset_pnl()
         if name == "params":
             # accept either a flat body or {"params": {...}}
             values = body.get("params") if isinstance(body.get("params"), dict) else body
