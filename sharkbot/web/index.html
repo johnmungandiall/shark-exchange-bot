@@ -179,6 +179,64 @@
   @media (max-width: 760px) {
     .pair { grid-column: 1 / -1; }
   }
+
+  /* Contract picker — the trading pair is chosen by LOOKING at the contracts
+     (name, leverage, last price, 24h change) instead of reading a bare list of
+     ticker symbols in a dropdown. */
+  .picker {
+    max-height: 320px;
+    overflow-y: auto;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #0a0d12;
+  }
+  .picker .pick {
+    display: grid;
+    grid-template-columns: 1fr auto auto auto;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    text-align: left;
+    padding: 9px 12px;
+    border: none;
+    border-bottom: 1px solid #1e2530;
+    border-radius: 0;
+    background: transparent;
+    color: var(--text);
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .picker .pick:last-child { border-bottom: none; }
+  .picker .pick:hover:not(:disabled) { background: #161c26; }
+  .picker .pick.sel { background: #16304f; box-shadow: inset 2px 0 0 var(--blue); }
+  .picker .pick[hidden] { display: none; }
+  .picker .p-sym { min-width: 0; }
+  .picker .p-code { display: block; font-weight: 700; font-size: 13px; }
+  .picker .p-name {
+    display: block;
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .picker .p-lev {
+    font-size: 11px;
+    color: var(--muted);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 2px 8px;
+    white-space: nowrap;
+  }
+  .picker .p-price { font-size: 12.5px; text-align: right; white-space: nowrap; }
+  .picker .p-chg { font-size: 12px; text-align: right; min-width: 62px; white-space: nowrap; }
+  .picker .p-chg.up { color: var(--green); }
+  .picker .p-chg.down { color: var(--red); }
+  .picker .p-empty {
+    padding: 14px 12px;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
   h2 {
     font-size: 11px;
     text-transform: uppercase;
@@ -1705,53 +1763,149 @@ function collectLadder() {
 }
 
 /* ------------------------------------------------------- symbol settings */
-let lastSymbolOptionsKey = "";
+/* The pair is chosen by SELECTING from the contract list — nothing is typed.
+   Every row shows the name, the maximum leverage, the last price and the 24h
+   change, exactly like the exchange's own contract list, and one click (or
+   Enter on a focused row) chooses it. */
+let contractsKey = "";
+// what the row list was built from, so a 1.5 s refresh repaints values instead
+// of rebuilding the DOM under the user's cursor
+let pickerSymbol = "";
 const dirtySymbol = new Set();
 
-function renderSymbolSettings(data) {
+function fmtPickerPrice(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return "—";
+  return n.toLocaleString("en-IN", { maximumFractionDigits: 2 });
+}
+
+function contractsOf(data) {
+  const rows = Array.isArray(data.available_contracts) ? data.available_contracts : [];
+  if (rows.length) return rows;
+  // First fetch not back yet (or it failed): show every known pair by name so
+  // the picker is never an empty box that silently swallows the selection.
   const symbols = Array.isArray(data.available_symbols) ? data.available_symbols : [];
-  const current = ((data.symbol_settings && data.symbol_settings.symbol) || "").trim().toUpperCase();
+  return symbols.map((symbol) => ({ symbol, name: symbol, leverage: null, last_price: null, change_pct: null }));
+}
+
+function currentSymbol(data) {
+  if (dirtySymbol.has("symbol") && pickerSymbol) return pickerSymbol;
+  return ((data.symbol_settings && data.symbol_settings.symbol) || "").trim().toUpperCase();
+}
+
+function buildPicker(rows, selected) {
   const box = $("symbolFields");
-  const baseOptions = symbols.length ? symbols : [];
-  const optionList = current && !baseOptions.includes(current)
-    ? [current, ...baseOptions]
-    : baseOptions;
-  const optionsKey = optionList.join("\u0000");
+  if (!box) return;
+  const list = rows.map((row) => {
+    const symbol = String(row.symbol || "").toUpperCase();
+    const name = String(row.name || symbol);
+    return (
+      `<button type="button" class="pick" data-symbol="${escapeHtml(symbol)}" ` +
+        `title="Trade ${escapeHtml(symbol)}">` +
+        `<span class="p-sym">` +
+          `<span class="p-code">${escapeHtml(symbol)}</span>` +
+          `<span class="p-name">${escapeHtml(name)}</span>` +
+        `</span>` +
+        `<span class="p-lev" data-f="lev">—</span>` +
+        `<span class="p-price mono" data-f="price">—</span>` +
+        `<span class="p-chg" data-f="chg">—</span>` +
+      `</button>`
+    );
+  }).join("");
+  box.innerHTML =
+    `<span class="plabel" style="display:block;margin-bottom:6px">` +
+      `Trading pair <em>(market)</em></span>` +
+    `<div class="picker" id="s_picker" role="listbox" aria-label="Trading pair">` +
+      (list || `<div class="p-empty">No contracts were listed by the exchange.</div>`) +
+    `</div>` +
+    `<span class="phelp" style="display:block;margin-top:6px">` +
+      `Select the contract the bot trades. Applies from the next start.</span>` +
+    `<p class="note" id="s_picked" style="margin:8px 0 0"></p>`;
 
-  let el = $("s_symbol");
-  if (!el || optionsKey !== lastSymbolOptionsKey) {
-    const prevSelected = el ? el.value : "";
-    const options = optionList
-      .map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`)
-      .join("");
-    const placeholder = options ? "" : `<option value="">(pair list unavailable)</option>`;
-    box.innerHTML =
-      `<label class="pfield">` +
-      `<span class="plabel">Trading pair <em>(market)</em></span>` +
-      `<select id="s_symbol">${placeholder}${options}</select>` +
-      `<span class="phelp">The contract the bot trades. Applies from the next start.</span>` +
-      `</label>`;
-    el = $("s_symbol");
-    el.addEventListener("change", () => dirtySymbol.add("symbol"));
-    lastSymbolOptionsKey = optionsKey;
-    if (prevSelected && optionList.includes(prevSelected)) {
-      el.value = prevSelected;
-    }
-  }
+  box.querySelectorAll(".pick").forEach((row) => {
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", "false");
+    row.addEventListener("click", () => selectContract(row.dataset.symbol || ""));
+    // keyboard: Space also chooses (a <button> already fires click on Enter)
+    row.addEventListener("keydown", (event) => {
+      if (event.key === " " || event.key === "Spacebar") {
+        event.preventDefault();
+        selectContract(row.dataset.symbol || "");
+      }
+    });
+  });
+  pickerSymbol = selected;
+}
 
-  if (el && document.activeElement !== el && !dirtySymbol.has("symbol")) {
-    if (optionList.includes(current)) el.value = current;
-    else if (optionList.length) el.value = optionList[0];
-    else el.value = "";
+function selectContract(symbol) {
+  pickerSymbol = String(symbol || "").toUpperCase();
+  if (pickerSymbol) dirtySymbol.add("symbol");
+  paintPicker();
+}
+
+function paintPicker() {
+  const rows = document.querySelectorAll("#s_picker .pick");
+  rows.forEach((row) => {
+    const symbol = row.dataset.symbol || "";
+    const chosen = symbol === pickerSymbol;
+    row.classList.toggle("sel", chosen);
+    row.setAttribute("aria-selected", chosen ? "true" : "false");
+  });
+  const picked = $("s_picked");
+  if (picked) {
+    picked.textContent = pickerSymbol
+      ? "Selected: " + pickerSymbol + " — press Apply all settings to save it."
+      : "";
   }
 }
 
+function renderSymbolSettings(data) {
+  const rows = contractsOf(data);
+  const selected = currentSymbol(data);
+  // rebuild only when the contract SET changes; otherwise repaint the numbers,
+  // so a refresh never yanks the list out from under the user's cursor
+  const key = rows.map((row) => String(row.symbol)).join("|");
+  if (key !== contractsKey || !$("s_picker")) {
+    buildPicker(rows, selected);
+    contractsKey = key;
+  } else if (!dirtySymbol.has("symbol")) {
+    pickerSymbol = selected;
+  }
+
+  rows.forEach((row) => {
+    const symbol = String(row.symbol || "").toUpperCase();
+    const el = document.querySelector(`#s_picker .pick[data-symbol="${symbol}"]`);
+    if (!el) return;
+    const lev = Number(row.leverage);
+    const levEl = el.querySelector('[data-f="lev"]');
+    if (levEl) levEl.textContent = Number.isFinite(lev) && lev > 0 ? "Upto " + lev + "x" : "—";
+    const priceEl = el.querySelector('[data-f="price"]');
+    if (priceEl) priceEl.textContent = fmtPickerPrice(row.last_price);
+    const chgEl = el.querySelector('[data-f="chg"]');
+    if (chgEl) {
+      const chg = Number(row.change_pct);
+      if (Number.isFinite(chg)) {
+        chgEl.textContent = (chg > 0 ? "+" : "") + chg.toFixed(3) + "%";
+        chgEl.className = "p-chg " + (chg >= 0 ? "up" : "down");
+      } else {
+        chgEl.textContent = "—";
+        chgEl.className = "p-chg";
+      }
+    }
+  });
+
+  const err = data.contracts_error || data.symbols_error;
+  if (err) {
+    const picked = $("s_picked");
+    if (picked) picked.textContent = "Contract list unavailable: " + err;
+  }
+  paintPicker();
+}
+
 function collectSymbol() {
-  const el = $("s_symbol");
-  if (!el) return { error: "Trading pair" };
-  const value = el.value.trim();
-  if (value === "") return { error: "Trading pair" };
-  return { body: { symbol: value } };
+  const symbol = pickerSymbol || currentSymbol(currentState || {});
+  if (!symbol) return { error: "Trading pair" };
+  return { body: { symbol: symbol } };
 }
 
 function changedLines(collected) {

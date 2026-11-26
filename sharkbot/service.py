@@ -14,6 +14,7 @@ is live.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections import deque
@@ -90,6 +91,8 @@ class BotService:
         wallet_fetcher: Callable[[], dict[str, Any]] | None = None,
         wallet_interval: float = 5.0,
         symbols_fetcher: Callable[[], list[str]] | None = None,
+        contracts_fetcher: Callable[[], list[dict[str, Any]]] | None = None,
+        contracts_interval: float = 60.0,
     ) -> None:
         self.config = config
         self._builder = builder
@@ -144,6 +147,20 @@ class BotService:
         # to re-fetch on every edit.
         self._available_symbols: list[str] | None = None
         self._symbols_error: str | None = None
+
+        # The contract list the trading-pair picker shows: symbol, display name,
+        # max leverage, last price and 24h change — the same facts the exchange's
+        # own contract list puts on screen, so a pair is chosen by looking at it
+        # rather than by remembering a ticker name.  Refreshed slowly in the
+        # background: the picker must never cost the bot's price-feed budget.
+        self._contracts_fetcher = contracts_fetcher
+        self._contracts_interval = max(15.0, float(contracts_interval))
+        self._contracts: list[dict[str, Any]] = []
+        self._contracts_at: float | None = None
+        self._contracts_error: str | None = None
+        self._contracts_thread: threading.Thread | None = None
+        self._contracts_stop = threading.Event()
+        self._contracts_lock = threading.Lock()
 
         # The operator's saved settings must come back after a RESTART of the
         # dashboard process, not only on the next Start: otherwise the page
@@ -517,8 +534,11 @@ class BotService:
             }
         with self._lock:
             cache_missing = self._available_symbols is None
-        if self._symbols_fetcher is not None and cache_missing:
-            self.refresh_symbols()
+        if cache_missing:
+            if self._contracts_fetcher is not None:
+                self.refresh_contracts()
+            elif self._symbols_fetcher is not None:
+                self.refresh_symbols()
         with self._lock:
             cached = self._available_symbols
             known = list(cached) if cached is not None else None
@@ -566,6 +586,105 @@ class BotService:
         with self._lock:
             self._available_symbols = cleaned
             self._symbols_error = None
+
+    # --------------------------------------------------------- contracts list
+    def start_contracts_refresh(self) -> None:
+        """Begin refreshing the contract list in the background."""
+        if self._contracts_fetcher is None or self._contracts_thread is not None:
+            return
+        thread = threading.Thread(
+            target=self._contracts_loop, name="sharkbot-contracts", daemon=True
+        )
+        self._contracts_thread = thread
+        thread.start()
+
+    def stop_contracts_refresh(self) -> None:
+        self._contracts_stop.set()
+
+    def _contracts_loop(self) -> None:
+        self.refresh_contracts()
+        while not self._contracts_stop.wait(self._contracts_interval):
+            self.refresh_contracts()
+
+    def refresh_contracts(self) -> list[dict[str, Any]]:
+        """Read the listed contracts with their live numbers.  Never raises."""
+        fetcher = self._contracts_fetcher
+        if fetcher is None:
+            return []
+        try:
+            rows = fetcher()
+        except Exception as exc:  # noqa: BLE001 - reported on the dashboard
+            with self._contracts_lock:
+                self._contracts_error = f"{type(exc).__name__}: {exc}"
+            return []
+
+        cleaned: list[dict[str, Any]] = []
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            try:
+                normalised = self._normalise_contract(row)
+            except Exception:  # noqa: BLE001 - one odd row must not blank the list
+                continue
+            if normalised is not None:
+                cleaned.append(normalised)
+        cleaned.sort(key=lambda item: item["symbol"])
+
+        with self._contracts_lock:
+            self._contracts = cleaned
+            self._contracts_at = self._clock()
+            self._contracts_error = None
+        # the pair picker and the symbol validator must never disagree about
+        # which contracts exist, so one fetch feeds both
+        if cleaned:
+            with self._lock:
+                self._available_symbols = [row["symbol"] for row in cleaned]
+                self._symbols_error = None
+        return cleaned
+
+    @staticmethod
+    def _normalise_contract(row: dict[str, Any]) -> dict[str, Any] | None:
+        """One picker row; ``None`` when the record names no contract."""
+
+        def text(*keys: str) -> str | None:
+            for key in keys:
+                value = row.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+            return None
+
+        def number(*keys: str) -> float | None:
+            for key in keys:
+                value = row.get(key)
+                if value is None or isinstance(value, bool):
+                    continue
+                try:
+                    parsed = float(value)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(parsed):
+                    return parsed
+            return None
+
+        symbol = text("symbol", "contractPair", "name")
+        if symbol is None:
+            return None
+        symbol = symbol.upper()
+        # ``name`` is the TICKER on the real payload ("BTCINR"), while
+        # ``contractName`` is the display name ("Bitcoin"); a name that differs
+        # from the ticker is therefore a display name, not a symbol.
+        display = text("contractName", "nameLong", "displayName")
+        if display is None:
+            candidate = text("name")
+            if candidate is not None and candidate.upper() != symbol:
+                display = candidate
+        return {
+            "symbol": symbol,
+            "name": display or symbol,
+            "leverage": number("max_leverage", "maxLeverage", "leverage"),
+            "last_price": number("last_price", "lastPrice", "price", "c"),
+            "change_pct": number("change_pct", "priceChangePercent", "P"),
+        }
 
     # ------------------------------------------------- import / export
     def export_settings(self) -> dict[str, Any]:
@@ -774,4 +893,8 @@ class BotService:
         with self._lock:
             payload["available_symbols"] = list(self._available_symbols or [])
             payload["symbols_error"] = self._symbols_error
+        with self._contracts_lock:
+            payload["available_contracts"] = [dict(row) for row in self._contracts]
+            payload["contracts_at"] = self._contracts_at
+            payload["contracts_error"] = self._contracts_error
         return payload

@@ -221,6 +221,45 @@ class ServiceTests(unittest.TestCase):
         snapshot = restarted.snapshot()
         self.assertEqual(snapshot["order_settings"]["leverage"], 33)
 
+    def test_contract_list_feeds_the_picker_and_the_validator(self):
+        """One fetch supplies both the picker's rows and the symbol validator."""
+        service = make_service(self.tmp)
+        service._contracts_fetcher = lambda: [
+            {"symbol": "SOLINR", "name": "Solana", "max_leverage": "100",
+             "last_price": "6838", "change_pct": "4.823"},
+            {"symbol": "btcinr", "contractName": "Bitcoin", "maxLeverage": 150},
+            {"contractName": "no symbol at all"},
+            "not a dict",
+        ]
+        rows = service.refresh_contracts()
+
+        self.assertEqual([r["symbol"] for r in rows], ["BTCINR", "SOLINR"])
+        sol = next(r for r in rows if r["symbol"] == "SOLINR")
+        self.assertEqual(sol["name"], "Solana")
+        self.assertAlmostEqual(sol["leverage"], 100.0)
+        self.assertAlmostEqual(sol["last_price"], 6838.0)
+        self.assertAlmostEqual(sol["change_pct"], 4.823)
+        btc = next(r for r in rows if r["symbol"] == "BTCINR")
+        self.assertEqual(btc["name"], "Bitcoin")
+        self.assertAlmostEqual(btc["leverage"], 150.0)
+        self.assertIsNone(btc["last_price"])
+
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["available_contracts"], rows)
+        self.assertIsNone(snapshot["contracts_error"])
+        # the validator must agree with the picker about what can be traded
+        self.assertEqual(snapshot["available_symbols"], ["BTCINR", "SOLINR"])
+        self.assertTrue(service.update_symbol_settings({"symbol": "SOLINR"})["ok"])
+        self.assertFalse(service.update_symbol_settings({"symbol": "NOPEINR"})["ok"])
+
+    def test_a_failed_contract_fetch_is_reported_not_fatal(self):
+        service = make_service(self.tmp)
+        service._contracts_fetcher = lambda: (_ for _ in ()).throw(RuntimeError("feed down"))
+        self.assertEqual(service.refresh_contracts(), [])
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["available_contracts"], [])
+        self.assertIn("feed down", snapshot["contracts_error"])
+
     def test_stop_with_square_off_closes_the_open_position_first(self):
         """The requested flow, through the service the dashboard calls."""
         service = make_service(self.tmp)

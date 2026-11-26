@@ -340,6 +340,45 @@ def cmd_ui(
             if isinstance(contract, dict) and contract.get("name")
         ]
 
+    def fetch_contracts() -> list[dict]:
+        """The listed contracts with the numbers the picker shows.
+
+        The pair list alone is a wall of ticker symbols, so each row also
+        carries what the exchange's own contract list puts on screen: the
+        display name, the maximum leverage and the live last price with its
+        24h change.  A ticker read that fails leaves that row's numbers empty
+        rather than dropping the contract — an unreadable price must never make
+        a tradeable pair disappear from the picker.
+        """
+        info = history_client.exchange_info(config.margin_asset)
+        contracts = info.get("contracts") if isinstance(info, dict) else None
+        if not isinstance(contracts, list):
+            return []
+        rows: list[dict] = []
+        for contract in contracts:
+            if not isinstance(contract, dict):
+                continue
+            name = contract.get("name") or contract.get("contractName")
+            if not name:
+                continue
+            symbol = str(name).upper()
+            row = {
+                "symbol": symbol,
+                "name": contract.get("contractName") or symbol,
+                "leverage": contract.get("maxLeverage"),
+                "last_price": None,
+                "change_pct": None,
+            }
+            try:
+                ticker = history_client.ticker(symbol)
+            except Exception:  # noqa: BLE001 - the row stays, its numbers do not
+                ticker = {}
+            if isinstance(ticker, dict):
+                row["last_price"] = ticker.get("c") or ticker.get("lastPrice")
+                row["change_pct"] = ticker.get("P") or ticker.get("priceChangePercent")
+            rows.append(row)
+        return rows
+
     service = BotService(
         config,
         builder=lambda want_live: build_clients(config, live=want_live),
@@ -348,10 +387,11 @@ def cmd_ui(
         orders_fetcher=fetch_recent_orders,
         wallet_fetcher=fetch_wallet,
         symbols_fetcher=fetch_symbols,
+        contracts_fetcher=fetch_contracts,
     )
     service.start_orders_refresh()
     service.start_wallet_refresh()
-    service.refresh_symbols()
+    service.start_contracts_refresh()
     try:
         ui = UiServer(service, host=host, port=port, log_handler=handler)
     except OSError as exc:
