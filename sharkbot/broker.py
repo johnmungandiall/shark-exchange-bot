@@ -36,9 +36,42 @@ ERR_MIN_NOTIONAL = 3010
 ERR_INSUFFICIENT_MARGIN = 3018
 ERR_LEVERAGE_LOCKED = {2305, 2306, 2312, 2313, 2314}
 
+# "The exchange will not change my preference" — refused, not broken.  The
+# account keeps whatever leverage / margin mode it already has and the bot
+# carries on, because placing an order never required this call to succeed.
+ERR_PREFERENCE_DENIED = {4002}
+
 
 class BrokerError(RuntimeError):
     """A trading action could not be completed safely."""
+
+
+def _is_refused_preference(exc: SharkError) -> bool:
+    """True when the exchange REFUSED the preference rather than failing.
+
+    Two shapes mean "you may not change this":
+      * the locked/dependency codes in ``ERR_LEVERAGE_LOCKED`` (a position or an
+        order exists, cross margin is not enabled, …);
+      * an access refusal — ``403`` with ``4002`` — which is what the live
+        exchange answered for ``update/preference`` on an API key that is not
+        allowed to change contract preferences.
+
+    Anything else (a 5xx, a bad signature, a network failure) is a real problem
+    and must keep raising.
+    """
+    code = exc.code
+    # A server failure is a real problem, whatever code it carries: never
+    # tolerate it, or a broken exchange would look like a refused preference.
+    if exc.status is not None and exc.status >= 500:
+        return False
+    if isinstance(code, int) and code in ERR_LEVERAGE_LOCKED:
+        return True
+    if isinstance(code, int) and code in ERR_PREFERENCE_DENIED:
+        return True
+    # 403 = the key may not change contract preferences.  That is still only a
+    # refusal: the account keeps its current leverage and margin mode, and a
+    # genuinely unusable key fails loudly later on the order itself.
+    return exc.status == 403
 
 
 @dataclass(frozen=True)
@@ -274,14 +307,26 @@ class Broker:
 
     # ----------------------------------------------------------- preference
     def ensure_preferences(self) -> dict[str, Any]:
-        """Apply leverage and margin mode, tolerating a locked contract."""
+        """Apply leverage and margin mode, tolerating a REFUSED preference.
+
+        Placing an order never depends on this call succeeding: if the exchange
+        will not change the preference, the account simply keeps the leverage
+        and margin mode it already has.  Refusals are therefore tolerated by
+        CODE (``2305``/``2306``/``2312``/``2313``/``2314`` locked) and by the
+        access-denied pair the exchange actually returns — ``403`` with
+        ``4002``.  Leaving 4002 fatal stopped the whole bot loop at startup in
+        LIVE mode before a single order could be placed.
+
+        A genuinely unrelated failure still raises, so a real problem is never
+        hidden.
+        """
         self.rules  # fail early if the symbol is not listed
         try:
             return self.client.update_preference(
                 self.symbol, self.leverage, self.margin_mode
             )
         except SharkError as exc:
-            if isinstance(exc.code, int) and exc.code in ERR_LEVERAGE_LOCKED:
+            if _is_refused_preference(exc):
                 LOGGER.warning(
                     "leverage/margin mode could not be applied (%s) — keeping the "
                     "account's existing setting and carrying on",

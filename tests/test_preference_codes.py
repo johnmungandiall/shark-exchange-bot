@@ -64,24 +64,28 @@ class _Rules:
 class _Client:
     """Raises exactly what the exchange raised, as a string code."""
 
-    def __init__(self, code) -> None:
+    def __init__(self, code, *, status: int = 400) -> None:
         self.code = code
+        self.status = status
 
     def exchange_info(self, market=None):
         return {"contracts": []}
 
     def update_preference(self, contract, leverage, margin_mode):
+        detail = "Bad request" if self.status == 400 else "Access denied"
         raise SharkError(
-            f"HTTP 400: {self.code} Bad request", status=400, code=self.code
+            f"HTTP {self.status}: {self.code} {detail}",
+            status=self.status,
+            code=self.code,
         )
 
 
 class EnsurePreferencesTests(unittest.TestCase):
     """A locked preference must never stop the bot from trading."""
 
-    def broker(self, code) -> Broker:
+    def broker(self, code, *, status=400) -> Broker:
         broker = Broker(
-            _Client(code),
+            _Client(code, status=status),
             symbol="SOLINR",
             margin_asset="INR",
             leverage=20,
@@ -108,6 +112,27 @@ class EnsurePreferencesTests(unittest.TestCase):
     def test_a_non_code_failure_still_raises(self):
         with self.assertRaises(SharkError):
             self.broker("something-else").ensure_preferences()
+
+    def test_the_access_denied_pair_is_tolerated(self):
+        """The reported LIVE failure: 403 with 4002 Access denied.
+
+        The exchange refused to change the contract preference.  That is a
+        refusal, not a broken account — the bot must keep the existing setting
+        and start trading instead of dying at bootstrap.
+        """
+        result = self.broker("4002", status=403).ensure_preferences()
+        self.assertTrue(result.get("skipped"), result)
+        self.assertIn("4002", result.get("reason", ""))
+
+    def test_a_plain_403_without_a_code_is_tolerated(self):
+        # a refused write is still a refusal even when the body names no code
+        result = self.broker(None, status=403).ensure_preferences()
+        self.assertTrue(result.get("skipped"), result)
+
+    def test_a_500_is_never_tolerated(self):
+        # a server failure is a real problem: it must keep raising
+        with self.assertRaises(SharkError):
+            self.broker("4002", status=500).ensure_preferences()
 
 
 if __name__ == "__main__":
