@@ -162,6 +162,23 @@
     min-width: 0;
   }
   section.wide { grid-column: 1 / -1; }
+  /* Position and Target ladder travel together: the ladder sits to the RIGHT of
+     the position on any width wide enough for two cards, and stacks only when
+     there is genuinely no room.  The wrapper spans two columns of the page grid
+     so it lands beside P&L instead of taking a whole row. */
+  .pair {
+    grid-column: span 2;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+    gap: 16px;
+    min-width: 0;
+  }
+  .pair > section { min-width: 0; height: 100%; }
+  /* One column available (narrow window): a two-column span would create an
+     implicit column and overflow, so the pair takes the single column. */
+  @media (max-width: 760px) {
+    .pair { grid-column: 1 / -1; }
+  }
   h2 {
     font-size: 11px;
     text-transform: uppercase;
@@ -458,7 +475,7 @@
     <p class="note" id="lineNote">Waiting for the first price tick…</p>
   </section>
 
-  <section class="wide" style="order:4">
+  <section class="wide" style="order:5">
     <h2>Live chart</h2>
     <div class="chart-legend" id="chartLegend"></div>
     <div class="chart-wrap">
@@ -487,33 +504,35 @@
 
 
 
-  <section style="order:3">
-    <h2>Position</h2>
-    <div id="posBanner" class="banner"></div>
-    <div class="grid">
-      <span class="k">Side</span><span class="v" id="posSide">flat</span>
-      <span class="k">Quantity</span><span class="v mono" id="posQty">—</span>
-      <span class="k">Entry</span><span class="v mono" id="posEntry">—</span>
-      <span class="k">Mark</span><span class="v mono" id="posMark">—</span>
-      <span class="k">Notional</span><span class="v mono" id="posNotional">—</span>
-      <span class="k">Margin</span><span class="v mono" id="posMargin">—</span>
-    </div>
-  </section>
+  <div class="pair" style="order:3">
+    <section>
+      <h2>Position</h2>
+      <div id="posBanner" class="banner"></div>
+      <div class="grid">
+        <span class="k">Side</span><span class="v" id="posSide">flat</span>
+        <span class="k">Quantity</span><span class="v mono" id="posQty">—</span>
+        <span class="k">Entry</span><span class="v mono" id="posEntry">—</span>
+        <span class="k">Mark</span><span class="v mono" id="posMark">—</span>
+        <span class="k">Notional</span><span class="v mono" id="posNotional">—</span>
+        <span class="k">Margin</span><span class="v mono" id="posMargin">—</span>
+      </div>
+    </section>
 
-  <section style="order:6">
-    <h2>Target ladder</h2>
-    <div class="grid">
-      <span class="k">Next rung</span><span class="v mono" id="ladderRung">—</span>
-      <span class="k">Step</span><span class="v mono" id="ladderStep">—</span>
-      <span class="k">State</span><span class="v" id="ladderState">off</span>
-    </div>
-    <div class="ladder">
-      <div class="track"></div>
-      <div class="fill" id="ladderFill" style="width:0%"></div>
-      <div class="mark" id="ladderMark" style="left:0%"></div>
-    </div>
-    <p class="note" id="ladderNote">Booked profit counts toward the next rung.</p>
-  </section>
+    <section>
+      <h2>Target ladder</h2>
+      <div class="grid">
+        <span class="k">Next rung</span><span class="v mono" id="ladderRung">—</span>
+        <span class="k">Step</span><span class="v mono" id="ladderStep">—</span>
+        <span class="k">State</span><span class="v" id="ladderState">off</span>
+      </div>
+      <div class="ladder">
+        <div class="track"></div>
+        <div class="fill" id="ladderFill" style="width:0%"></div>
+        <div class="mark" id="ladderMark" style="left:0%"></div>
+      </div>
+      <p class="note" id="ladderNote">Booked profit counts toward the next rung.</p>
+    </section>
+  </div>
 
   <section style="order:7">
     <h2>Guards &amp; settings</h2>
