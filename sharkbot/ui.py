@@ -130,6 +130,13 @@ class UiServer:
                 else body
             )
             return self.service.update_ladder_settings(values)
+        if name == "symbol-settings":
+            if "symbol_settings" in body and not isinstance(
+                body["symbol_settings"], dict
+            ):
+                return {"ok": False, "message": "symbol_settings must be an object"}
+            values = body.get("symbol_settings", body)
+            return self.service.update_symbol_settings(values)
         if name == "import":
             return self.service.import_settings(body)
         return {"ok": False, "message": f"unknown action {name!r}"}

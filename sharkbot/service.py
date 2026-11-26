@@ -28,6 +28,11 @@ from .laddersettings import (
     ladder_settings_view,
     validate_ladder_updates,
 )
+from .symbolsettings import (
+    apply_to_config as apply_symbol_to_config,
+    symbol_settings_view,
+    validate_symbol_updates,
+)
 from .state import StateStore
 from .tunables import apply_tunables, params_dict, tunables_view
 
@@ -83,6 +88,7 @@ class BotService:
         orders_interval: float = 10.0,
         wallet_fetcher: Callable[[], dict[str, Any]] | None = None,
         wallet_interval: float = 5.0,
+        symbols_fetcher: Callable[[], list[str]] | None = None,
     ) -> None:
         self.config = config
         self._builder = builder
@@ -124,6 +130,16 @@ class BotService:
         self._wallet_stop = threading.Event()
         self._wallet_lock = threading.Lock()
 
+        # Listed contracts for the pair dropdown.  Populated from the exchange
+        # (best-effort, never blocking the bot loop); used to validate a symbol
+        # edit when it is available.
+        self._symbols_fetcher = symbols_fetcher
+        # None = never fetched yet; [] = fetched, exchange listed nothing.  The
+        # distinction matters: an empty result is a real answer, not a signal
+        # to re-fetch on every edit.
+        self._available_symbols: list[str] | None = None
+        self._symbols_error: str | None = None
+
     # ------------------------------------------------------------- lifecycle
     @property
     def running(self) -> bool:
@@ -162,6 +178,16 @@ class BotService:
                 except (ValueError, TypeError):
                     LOGGER.warning(
                         "saved ladder settings are unusable — keeping env defaults"
+                    )
+            saved_symbol = StateStore(self.config.state_file).load().symbol_params
+            if saved_symbol:
+                try:
+                    apply_symbol_to_config(
+                        self.config, validate_symbol_updates(saved_symbol)
+                    )
+                except (ValueError, TypeError):
+                    LOGGER.warning(
+                        "saved symbol is unusable — keeping env default"
                     )
             try:
                 client, broker = self._builder(want_live)
@@ -394,6 +420,67 @@ class BotService:
             "ladder_settings": values,
         }
 
+    def update_symbol_settings(self, updates: object) -> dict[str, Any]:
+        """Validate + persist the traded pair; it binds at the next start."""
+        if self.running:
+            return {
+                "ok": False,
+                "message": (
+                    "stop the bot first — the symbol binds when the bot starts"
+                ),
+            }
+        with self._lock:
+            cache_missing = self._available_symbols is None
+        if self._symbols_fetcher is not None and cache_missing:
+            self.refresh_symbols()
+        with self._lock:
+            cached = self._available_symbols
+            known = list(cached) if cached is not None else None
+        try:
+            values = validate_symbol_updates(updates, known=known)
+        except (ValueError, TypeError) as exc:
+            return {"ok": False, "message": str(exc)}
+
+        store = StateStore(self.config.state_file)
+        state = store.load()
+        previous_symbol = state.symbol_params
+        state.symbol_params = values
+        try:
+            store.save(state)
+        except OSError as exc:
+            state.symbol_params = previous_symbol
+            return {"ok": False, "message": f"could not save the symbol: {exc}"}
+
+        apply_symbol_to_config(self.config, values)
+
+        LOGGER.info("trading pair set to %s (next start)", values["symbol"])
+        return {
+            "ok": True,
+            "message": f"saved — the next start trades {values['symbol']}",
+            "symbol_settings": values,
+        }
+
+    def refresh_symbols(self) -> None:
+        """Refresh the listed-pair cache.  Never raises, never blocks the loop."""
+        if self._symbols_fetcher is None:
+            return
+        try:
+            names = self._symbols_fetcher()
+        except Exception as exc:  # noqa: BLE001 - reported on the dashboard
+            with self._lock:
+                self._symbols_error = f"{type(exc).__name__}: {exc}"
+            return
+        cleaned = sorted(
+            {
+                str(name).upper()
+                for name in (names or [])
+                if isinstance(name, str) and name.strip()
+            }
+        )
+        with self._lock:
+            self._available_symbols = cleaned
+            self._symbols_error = None
+
     # ------------------------------------------------- import / export
     def export_settings(self) -> dict[str, Any]:
         """A complete, self-contained snapshot of every editable setting."""
@@ -405,6 +492,7 @@ class BotService:
                 "params": snap["params"],
                 "order_settings": snap["order_settings"],
                 "ladder_settings": snap["ladder_settings"],
+                "symbol_settings": snap["symbol_settings"],
             },
         }
 
@@ -430,6 +518,7 @@ class BotService:
             ("params", self.update_params),
             ("order_settings", self.update_order_settings),
             ("ladder_settings", self.update_ladder_settings),
+            ("symbol_settings", self.update_symbol_settings),
         ):
             if key not in source:
                 continue
@@ -560,6 +649,7 @@ class BotService:
             },
             "order_settings": order_settings_view(self.config),
             "ladder_settings": ladder_settings_view(self.config),
+            "symbol_settings": symbol_settings_view(self.config),
             "service": {
                 "started_at": self.started_at,
                 "started_live": self.started_live,
@@ -594,4 +684,7 @@ class BotService:
         with self._wallet_lock:
             payload["wallet"] = self._wallet
             payload["wallet_error"] = self._wallet_error
+        with self._lock:
+            payload["available_symbols"] = list(self._available_symbols or [])
+            payload["symbols_error"] = self._symbols_error
         return payload

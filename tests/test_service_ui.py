@@ -340,6 +340,43 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(service.update_ladder_settings({"step": 200.0})["ok"])
         self.assertEqual(service.config.ladder_step, 200.0)
 
+    def test_update_symbol_settings_applies_and_persists(self):
+        service = make_service(self.tmp)
+        result = service.update_symbol_settings({"symbol": "btcinr"})
+        self.assertTrue(result["ok"], result.get("message"))
+        self.assertEqual(service.config.symbol, "BTCINR")
+        self.assertEqual(service.snapshot()["symbol_settings"]["symbol"], "BTCINR")
+        from sharkbot.state import StateStore
+        saved = StateStore(service.config.state_file).load().symbol_params
+        self.assertEqual(saved["symbol"], "BTCINR")
+
+    def test_update_symbol_settings_rejects_bad_values(self):
+        service = make_service(self.tmp)
+        self.assertFalse(service.update_symbol_settings({})["ok"])
+        self.assertFalse(service.update_symbol_settings({"symbol": ""})["ok"])
+        self.assertFalse(service.update_symbol_settings({"symbol": "sol inr"})["ok"])
+        self.assertFalse(service.update_symbol_settings({"symbol": 123})["ok"])
+        self.assertFalse(service.update_symbol_settings({"symbol": ["SOLINR"]})["ok"])
+        self.assertEqual(service.config.symbol, "SOLINR")
+
+    def test_update_symbol_settings_validates_against_listed_pairs(self):
+        service = make_service(self.tmp)
+        service._symbols_fetcher = lambda: ["SOLINR", "BTCINR"]
+        service.refresh_symbols()
+        self.assertFalse(
+            service.update_symbol_settings({"symbol": "NOTAPAIR"})["ok"]
+        )
+        self.assertTrue(service.update_symbol_settings({"symbol": "BTCINR"})["ok"])
+
+    def test_update_symbol_settings_refused_while_running(self):
+        service = make_service(self.tmp)
+        self.addCleanup(service.stop)
+        self.assertTrue(service.start(live=False)["ok"])
+        time.sleep(0.15)
+        result = service.update_symbol_settings({"symbol": "BTCINR"})
+        self.assertFalse(result["ok"])
+        self.assertIn("stop the bot", result["message"])
+
     def test_export_settings_shapes_a_self_contained_document(self):
         service = make_service(self.tmp)
         export = service.export_settings()
@@ -540,6 +577,28 @@ class UiServerTests(unittest.TestCase):
         self.assertTrue(payload["ok"], payload.get("message"))
         self.assertEqual(payload["order_settings"]["leverage"], 30)
         self.assertEqual(self.service.config.leverage, 30)
+
+    def test_symbol_settings_endpoint_requires_the_header(self):
+        body = {"symbol": "BTCINR"}
+        status, payload = self._post("/api/symbol-settings", body, header=False)
+        self.assertEqual(status, 403)
+        self.assertFalse(payload["ok"])
+
+    def test_symbol_settings_endpoint_updates(self):
+        body = {"symbol": "BTCINR"}
+        status, payload = self._post("/api/symbol-settings", body, header=True)
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"], payload.get("message"))
+        self.assertEqual(payload["symbol_settings"]["symbol"], "BTCINR")
+        self.assertEqual(self.service.config.symbol, "BTCINR")
+
+    def test_symbol_settings_endpoint_rejects_non_dict_symbol_settings(self):
+        status, payload = self._post(
+            "/api/symbol-settings", {"symbol_settings": "BTCINR"}, header=True
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertFalse(payload["ok"])
+        self.assertIn("must be an object", payload["message"])
 
     def test_export_endpoint_returns_current_settings(self):
         status, body = self._get("/api/settings/export")

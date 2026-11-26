@@ -521,6 +521,12 @@
     Breakout distance decides where entries trigger; trailing decides how far
     the Base Line follows price in a trade.
   </p>
+  <h3>Symbol / market</h3>
+  <div id="symbolFields"></div>
+  <p class="note" id="symbolNote">
+    The pair binds when the bot starts — stop the bot, pick a pair, then
+    start again.
+  </p>
   <h3>Order settings</h3>
   <div id="orderFields"></div>
   <p class="note" id="orderNote">
@@ -697,6 +703,7 @@ function render(data) {
   renderParams(data);
   renderOrderSettings(data);
   renderLadderSettings(data);
+  renderSymbolSettings(data);
   renderOrders(data);
 
   /* restore the last-used mode on a fresh page load — only until the user
@@ -1290,6 +1297,7 @@ function importSettings(file) {
       dirtyParams.clear();
       dirtyOrder.clear();
       dirtyLadder.clear();
+      dirtySymbol.clear();
     });
   };
   run().catch((err) =>
@@ -1511,6 +1519,56 @@ function collectLadder() {
   return { body };
 }
 
+/* ------------------------------------------------------- symbol settings */
+let lastSymbolOptionsKey = "";
+const dirtySymbol = new Set();
+
+function renderSymbolSettings(data) {
+  const symbols = Array.isArray(data.available_symbols) ? data.available_symbols : [];
+  const current = ((data.symbol_settings && data.symbol_settings.symbol) || "").trim().toUpperCase();
+  const box = $("symbolFields");
+  const baseOptions = symbols.length ? symbols : [];
+  const optionList = current && !baseOptions.includes(current)
+    ? [current, ...baseOptions]
+    : baseOptions;
+  const optionsKey = optionList.join("\u0000");
+
+  let el = $("s_symbol");
+  if (!el || optionsKey !== lastSymbolOptionsKey) {
+    const prevSelected = el ? el.value : "";
+    const options = optionList
+      .map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`)
+      .join("");
+    const placeholder = options ? "" : `<option value="">(pair list unavailable)</option>`;
+    box.innerHTML =
+      `<label class="pfield">` +
+      `<span class="plabel">Trading pair <em>(market)</em></span>` +
+      `<select id="s_symbol">${placeholder}${options}</select>` +
+      `<span class="phelp">The contract the bot trades. Applies from the next start.</span>` +
+      `</label>`;
+    el = $("s_symbol");
+    el.addEventListener("change", () => dirtySymbol.add("symbol"));
+    lastSymbolOptionsKey = optionsKey;
+    if (prevSelected && optionList.includes(prevSelected)) {
+      el.value = prevSelected;
+    }
+  }
+
+  if (el && document.activeElement !== el && !dirtySymbol.has("symbol")) {
+    if (optionList.includes(current)) el.value = current;
+    else if (optionList.length) el.value = optionList[0];
+    else el.value = "";
+  }
+}
+
+function collectSymbol() {
+  const el = $("s_symbol");
+  if (!el) return { error: "Trading pair" };
+  const value = el.value.trim();
+  if (value === "") return { error: "Trading pair" };
+  return { body: { symbol: value } };
+}
+
 function changedLines(collected) {
   const prev = currentState || {};
   const lines = [];
@@ -1534,12 +1592,16 @@ function changedLines(collected) {
       push(spec.label, prev.ladder_settings && prev.ladder_settings[spec.name], collected[2].body[spec.name]);
     }
   });
+  const sym = collected[3] && collected[3].body;
+  if (sym && sym.symbol !== undefined) {
+    push("Trading pair", prev.symbol_settings && prev.symbol_settings.symbol, sym.symbol);
+  }
   return lines;
 }
 
 $("btnApplySettings").addEventListener("click", async () => {
   if (busy || !paramSpecs.length) return;
-  const collected = [collectParams(), collectOrder(), collectLadder()];
+  const collected = [collectParams(), collectOrder(), collectLadder(), collectSymbol()];
   for (const part of collected) {
     if (part.error) { alert("Please fill in " + part.error + "."); return; }
   }
@@ -1553,10 +1615,12 @@ $("btnApplySettings").addEventListener("click", async () => {
     params: collected[0].body,
     order_settings: collected[1].body,
     ladder_settings: collected[2].body,
+    symbol_settings: collected[3].body,
   }, () => {
     dirtyParams.clear();
     dirtyOrder.clear();
     dirtyLadder.clear();
+    dirtySymbol.clear();
   });
 });
 

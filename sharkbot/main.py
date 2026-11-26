@@ -326,6 +326,17 @@ def cmd_ui(
     def fetch_wallet() -> dict:
         return history_client.futures_wallet(config.margin_asset)
 
+    def fetch_symbols() -> list[str]:
+        info = history_client.exchange_info(config.margin_asset)
+        contracts = info.get("contracts") if isinstance(info, dict) else None
+        if not isinstance(contracts, list):
+            return []
+        return [
+            str(contract.get("name")).upper()
+            for contract in contracts
+            if isinstance(contract, dict) and contract.get("name")
+        ]
+
     service = BotService(
         config,
         builder=lambda want_live: build_clients(config, live=want_live),
@@ -333,9 +344,11 @@ def cmd_ui(
         log_handler=handler,
         orders_fetcher=fetch_recent_orders,
         wallet_fetcher=fetch_wallet,
+        symbols_fetcher=fetch_symbols,
     )
     service.start_orders_refresh()
     service.start_wallet_refresh()
+    service.refresh_symbols()
     try:
         ui = UiServer(service, host=host, port=port, log_handler=handler)
     except OSError as exc:

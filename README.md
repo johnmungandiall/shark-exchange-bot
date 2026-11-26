@@ -72,6 +72,10 @@ LIVE=false
 `EXCHANGE_URL` points at the website; the bot uses
 `https://api.sharkexchange.in` for the API unless `API_BASE_URL` is set.
 
+The dashboard Settings can also change the traded pair (`symbol`) from the
+listed contracts — it binds at the next start, so pick it while the bot is
+stopped.
+
 ## 4. Commands
 
 ```
