@@ -335,6 +335,11 @@
     <button type="button" id="btnStart" class="primary">Start (paper)</button>
     <button type="button" id="btnStop" disabled>Stop</button>
   </div>
+  <div class="btn-group">
+    <button type="button" id="btnExport">Export settings</button>
+    <button type="button" id="btnImport">Import settings</button>
+    <input type="file" id="importFile" accept="application/json,.json" style="display:none">
+  </div>
   <div class="danger-zone">
     <button type="button" id="btnClose" class="danger" disabled>Square off</button>
   </div>
@@ -616,6 +621,8 @@ function render(data) {
   $("btnModeLive").disabled = running || busy;
   $("btnApplyParams").disabled = busy;
   $("btnApplyLadderSettings").disabled = busy;
+  $("btnExport").disabled = busy;
+  $("btnImport").disabled = busy;
   renderParams(data);
   renderOrderSettings(data);
   renderLadderSettings(data);
@@ -1142,6 +1149,62 @@ $("btnClose").addEventListener("click", async () => {
     true
   );
   if (ok) act("square-off", {});
+});
+
+/* ---------------------------------------------------- import / export */
+function exportSettings() {
+  const run = async () => {
+    const response = await fetch("/api/settings/export", { cache: "no-store" });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const payload = await response.json();
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `sharkbot-settings-${stamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showNotice("ok", "Settings exported.");
+  };
+  run().catch((err) =>
+    showNotice("err", "Export failed: " + (err && err.message ? err.message : err))
+  );
+}
+
+function importSettings(file) {
+  if (busy) return;
+  const run = async () => {
+    let payload;
+    try {
+      payload = JSON.parse(await file.text());
+    } catch (err) {
+      throw new Error(
+        "the file is not valid JSON: " + (err && err.message ? err.message : err)
+      );
+    }
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      throw new Error("the file does not contain a settings object");
+    }
+    act("import", payload, () => {
+      dirtyParams.clear();
+      dirtyOrder.clear();
+      dirtyLadder.clear();
+    });
+  };
+  run().catch((err) =>
+    showNotice("err", "Import failed: " + (err && err.message ? err.message : err))
+  );
+}
+
+$("btnExport").addEventListener("click", exportSettings);
+$("btnImport").addEventListener("click", () => $("importFile").click());
+$("importFile").addEventListener("change", (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (file) importSettings(file);
+  e.target.value = "";
 });
 
 /* --------------------------------------------------------- strategy inputs */

@@ -366,6 +366,57 @@ class BotService:
             "ladder_settings": values,
         }
 
+    # ------------------------------------------------- import / export
+    def export_settings(self) -> dict[str, Any]:
+        """A complete, self-contained snapshot of every editable setting."""
+        snap = self.snapshot()
+        return {
+            "version": 1,
+            "exported_at": self._clock(),
+            "settings": {
+                "params": snap["params"],
+                "order_settings": snap["order_settings"],
+                "ladder_settings": snap["ladder_settings"],
+            },
+        }
+
+    def import_settings(self, payload: object) -> dict[str, Any]:
+        """Apply a previously exported settings object.
+
+        Accepts either the full export document (with a ``settings`` block) or a
+        bare ``{"params": ..., "order_settings": ..., "ladder_settings": ...}``
+        object. Each present block is validated and applied through the normal
+        update paths, so a live bot picks it up on the next tick and a stopped
+        one has it saved for the next start. Stops at the first bad block.
+        """
+        if not isinstance(payload, dict):
+            return {"ok": False, "message": "expected an object of settings"}
+        source = (
+            payload.get("settings")
+            if isinstance(payload.get("settings"), dict)
+            else payload
+        )
+
+        applied: dict[str, Any] = {}
+        for key, applier in (
+            ("params", self.update_params),
+            ("order_settings", self.update_order_settings),
+            ("ladder_settings", self.update_ladder_settings),
+        ):
+            if key not in source:
+                continue
+            result = applier(source[key])
+            if not result.get("ok"):
+                label = "strategy inputs" if key == "params" else key.replace("_", " ")
+                return {
+                    "ok": False,
+                    "message": f"{label}: {result.get('message')}",
+                }
+            applied[key] = result.get(key)
+        if not applied:
+            return {"ok": False, "message": "no settings were found to import"}
+        return {"ok": True, "message": "settings imported", **applied}
+
     # ------------------------------------------------------------- orders
     def start_orders_refresh(self) -> None:
         """Begin polling the exchange's order history in the background."""

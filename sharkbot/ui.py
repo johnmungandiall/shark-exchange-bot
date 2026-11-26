@@ -99,6 +99,10 @@ class UiServer:
     def do_state(self) -> dict[str, Any]:
         return self.service.snapshot()
 
+    def export_settings(self) -> dict[str, Any]:
+        """The complete settings document for the export endpoint."""
+        return self.service.export_settings()
+
     def do_action(self, name: str, body: dict[str, Any]) -> dict[str, Any]:
         if name == "start":
             return self.service.start(live=bool(body.get("live", False)))
@@ -124,6 +128,8 @@ class UiServer:
                 else body
             )
             return self.service.update_ladder_settings(values)
+        if name == "import":
+            return self.service.import_settings(body)
         return {"ok": False, "message": f"unknown action {name!r}"}
 
     def read_page(self) -> bytes:
@@ -216,6 +222,9 @@ def _make_handler(ui: UiServer):
                 return
             if path == "/api/health":
                 self._send_json({"ok": True, "running": ui.service.running})
+                return
+            if path == "/api/settings/export":
+                self._send_json(ui.export_settings())
                 return
             self._send_json(
                 {"ok": False, "message": f"no route {path!r}"},

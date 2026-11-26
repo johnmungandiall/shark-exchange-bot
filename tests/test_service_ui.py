@@ -318,6 +318,73 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(service.update_ladder_settings({"step": 200.0})["ok"])
         self.assertEqual(service.config.ladder_step, 200.0)
 
+    def test_export_settings_shapes_a_self_contained_document(self):
+        service = make_service(self.tmp)
+        export = service.export_settings()
+        self.assertEqual(export["version"], 1)
+        settings = export["settings"]
+        self.assertIn("params", settings)
+        self.assertIn("order_settings", settings)
+        self.assertIn("ladder_settings", settings)
+        self.assertAlmostEqual(settings["params"]["offset_pct"], 0.005)
+        self.assertEqual(settings["order_settings"]["leverage"], 20)
+        self.assertIn("enabled", settings["ladder_settings"])
+
+    def test_import_settings_applies_every_block(self):
+        service = make_service(self.tmp)
+        doc = {
+            "version": 1,
+            "settings": {
+                "params": {"offset_pct": 0.25, "trail_pct": 1.5},
+                "order_settings": {
+                    "leverage": 33,
+                    "margin_mode": "CROSS",
+                    "margin_per_trade_inr": 250.0,
+                    "fixed_quantity": "0.5",
+                },
+                "ladder_settings": {
+                    "enabled": True,
+                    "step": 250.0,
+                    "max_gap_enabled": False,
+                    "max_gap": 500.0,
+                    "seed_ticks": 5,
+                },
+            },
+        }
+        result = service.import_settings(doc)
+        self.assertTrue(result["ok"], result.get("message"))
+        self.assertEqual(service.config.leverage, 33)
+        self.assertEqual(service.config.margin_mode, "CROSS")
+        self.assertTrue(service.config.ladder_enabled)
+        self.assertEqual(service.config.ladder_step, 250.0)
+        from sharkbot.state import StateStore
+
+        saved = StateStore(service.config.state_file).load().engine_params
+        self.assertIsNotNone(saved)
+        self.assertAlmostEqual(saved["offset_pct"], 0.25)
+        self.assertAlmostEqual(saved["trail_pct"], 1.5)
+
+    def test_import_settings_stops_at_the_first_bad_block(self):
+        service = make_service(self.tmp)
+        doc = {
+            "settings": {
+                "params": {"offset_pct": 0.25},
+                "order_settings": {"leverage": 999},
+            }
+        }
+        result = service.import_settings(doc)
+        self.assertFalse(result["ok"])
+        self.assertIn("order settings", result["message"])
+        # the bad block must not have changed anything
+        self.assertEqual(service.config.leverage, 20)
+        self.assertEqual(service.config.margin_mode, "ISOLATED")
+
+    def test_import_settings_rejects_non_object(self):
+        service = make_service(self.tmp)
+        self.assertFalse(service.import_settings([])["ok"])
+        self.assertFalse(service.import_settings(None)["ok"])
+        self.assertFalse(service.import_settings({"settings": {"params": 42}})["ok"])
+
     def test_memory_log_handler_keeps_a_bounded_history(self):
         handler = MemoryLogHandler(capacity=3)
         import logging
@@ -450,6 +517,38 @@ class UiServerTests(unittest.TestCase):
         self.assertEqual(status, 200, payload)
         self.assertTrue(payload["ok"], payload.get("message"))
         self.assertEqual(payload["order_settings"]["leverage"], 30)
+        self.assertEqual(self.service.config.leverage, 30)
+
+    def test_export_endpoint_returns_current_settings(self):
+        status, body = self._get("/api/settings/export")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertIn("version", payload)
+        settings = payload["settings"]
+        self.assertIn("params", settings)
+        self.assertIn("order_settings", settings)
+        self.assertIn("ladder_settings", settings)
+
+    def test_import_endpoint_requires_the_header(self):
+        doc = {"settings": {"params": {"offset_pct": 0.25}}}
+        status, payload = self._post("/api/import", doc, header=False)
+        self.assertEqual(status, 403)
+        self.assertFalse(payload["ok"])
+
+    def test_import_endpoint_applies_settings(self):
+        doc = {
+            "settings": {
+                "order_settings": {
+                    "leverage": 30,
+                    "margin_mode": "ISOLATED",
+                    "margin_per_trade_inr": 200.0,
+                    "fixed_quantity": "",
+                },
+            }
+        }
+        status, payload = self._post("/api/import", doc, header=True)
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"], payload.get("message"))
         self.assertEqual(self.service.config.leverage, 30)
 
 
