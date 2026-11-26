@@ -88,7 +88,7 @@ class BotConfig:
     user_category: str = "EXTERNAL"
 
     # --- feed / timing ------------------------------------------------
-    poll_interval_s: float = 1.2
+    poll_interval_s: float = 0.5
     feed_gap_s: float = 3.0
     feed_giveup_s: float = 15.0
     price_freeze_s: float = 60.0
@@ -234,7 +234,7 @@ def load_config(env_file: Path | None = None, live_override: bool | None = None)
         fixed_quantity=float(fixed_qty_raw) if fixed_qty_raw else None,
         device_type=(env.get("DEVICE_TYPE") or "WEB").strip(),
         user_category=(env.get("USER_CATEGORY") or "EXTERNAL").strip(),
-        poll_interval_s=_as_float(env, "POLL_INTERVAL_S", 1.2),
+        poll_interval_s=_as_float(env, "POLL_INTERVAL_S", 0.5),
         feed_gap_s=_as_float(env, "FEED_GAP_S", 3.0),
         feed_giveup_s=_as_float(env, "FEED_GIVEUP_S", 15.0),
         price_freeze_s=_as_float(env, "PRICE_FREEZE_S", 60.0),
