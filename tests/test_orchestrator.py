@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from sharkbot.broker import BrokerError
 from sharkbot.config import BotConfig
 from sharkbot.engine import Decision, EngineParams, IndexCrossEngine, Side, SideMode
 from sharkbot.feed import Tick
@@ -402,6 +403,75 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(described["mode"], "PAPER")
         self.assertEqual(described["symbol"], "SOLINR")
         self.assertEqual(described["leverage"], 20)
+
+    # ------------------------------------------------ stop: square off, THEN stop
+    def test_stop_squares_off_the_position_before_stopping(self):
+        """The requested flow: Stop closes every position, then the loop ends."""
+        bot, feed, clock, broker, _ = build(self.tmp)
+        bot.bootstrap()
+        feed.push(1000.0)
+        bot.cycle()
+        feed.push(1000.5)
+        clock.advance(1)
+        bot.cycle()
+        self.assertIsNotNone(broker.open_position())
+
+        bot.request_stop(square_off=True)
+        bot.run(max_cycles=1)
+
+        self.assertIsNone(broker.open_position())          # squared off first
+        self.assertTrue(bot.stop_requested)                # ...then stopped
+        self.assertEqual(bot.describe()["stop_square_off"], "squared off")
+        self.assertEqual(bot.snapshot()["stop_square_off"], "squared off")
+
+    def test_plain_stop_leaves_the_position_open(self):
+        """Ctrl+C / a plain stop keeps the old behaviour: report, never close."""
+        bot, feed, clock, broker, _ = build(self.tmp)
+        bot.bootstrap()
+        feed.push(1000.0)
+        bot.cycle()
+        feed.push(1000.5)
+        clock.advance(1)
+        bot.cycle()
+        self.assertIsNotNone(broker.open_position())
+
+        bot.request_stop()  # no square-off asked for
+        bot.run(max_cycles=1)
+
+        self.assertIsNotNone(broker.open_position())
+        self.assertIsNone(bot.describe()["stop_square_off"])
+
+    def test_stop_reports_honestly_when_the_close_fails(self):
+        """A close that never lands must be SAID, not dressed up as success."""
+        bot, feed, clock, broker, _ = build(self.tmp)
+        bot.bootstrap()
+        feed.push(1000.0)
+        bot.cycle()
+        feed.push(1000.5)
+        clock.advance(1)
+        bot.cycle()
+
+        def broken(reason=None):
+            raise BrokerError("exchange down")
+
+        broker.close_all = broken  # type: ignore[assignment]
+        bot.request_stop(square_off=True)
+        bot.run(max_cycles=1)
+
+        outcome = bot.describe()["stop_square_off"]
+        self.assertTrue(outcome.startswith("square-off failed"), outcome)
+        self.assertIn("exchange down", outcome)
+
+    def test_stop_is_flat_when_nothing_was_open(self):
+        bot, feed, clock, broker, _ = build(self.tmp)
+        bot.bootstrap()
+        feed.push(1000.0)
+        bot.cycle()
+        self.assertIsNone(broker.open_position())
+
+        bot.request_stop(square_off=True)
+        bot.run(max_cycles=1)
+        self.assertEqual(bot.describe()["stop_square_off"], "squared off")
 
 
 class StateStoreTests(unittest.TestCase):

@@ -107,7 +107,8 @@ class UiServer:
         if name == "start":
             return self.service.start(live=bool(body.get("live", False)))
         if name == "stop":
-            return self.service.stop()
+            # the dashboard's Stop squares off first; the caller may opt out
+            return self.service.stop(square_off=bool(body.get("square_off", False)))
         if name == "square-off":
             return self.service.square_off()
         if name == "reset-pnl":
@@ -248,9 +249,13 @@ def _make_handler(ui: UiServer):
                     status=HTTPStatus.NOT_FOUND,
                 )
                 return
+            # Read the body BEFORE any early return.  Answering while the request
+            # body is still unread leaves bytes in the socket, so on Windows the
+            # close turns into an RST and the caller sees ConnectionAbortedError
+            # instead of the intended 403 JSON — the rejection becomes invisible.
+            body = self._read_body()
             if not self._action_allowed():
                 return
-            body = self._read_body()
             name = path[len("/api/"):]
             try:
                 result = ui.do_action(name, body)

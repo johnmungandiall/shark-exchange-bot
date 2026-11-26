@@ -97,6 +97,10 @@ class BotService:
         self.log_handler = log_handler
         self._clock = clock
         self._join_timeout = join_timeout
+        # A stop that squares off waits for the exchange to settle each close and
+        # retries with backoff, so it needs a longer window than a plain stop.
+        # Bounded: the loop's own close attempts are capped, never endless.
+        self._square_off_join_timeout = max(float(join_timeout), 60.0)
 
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -233,16 +237,25 @@ class BotService:
         finally:
             LOGGER.info("bot loop finished")
 
-    def stop(self) -> dict[str, Any]:
-        """Ask the loop to stop and wait for it to unwind."""
+    def stop(self, *, square_off: bool = False) -> dict[str, Any]:
+        """Stop the bot.  With ``square_off=True`` every position is closed FIRST.
+
+        The dashboard's Stop button asks for that flow: the loop squares off
+        every open position on its own thread, and only then unwinds.  The
+        default (no square-off) is the old behaviour and is what the idle
+        cleanup paths use, so nothing else silently changes.
+        """
         orchestrator = self._orchestrator
         thread = self._thread
         if orchestrator is None or thread is None:
             return {"ok": True, "message": "the bot is not running"}
         if not thread.is_alive():
             return {"ok": True, "message": "the bot is not running"}
-        orchestrator.request_stop()
-        thread.join(self._join_timeout)
+        orchestrator.request_stop(square_off=square_off)
+        # a square-off waits for the exchange to settle the book and retries with
+        # backoff, so give it its own, longer window — otherwise a healthy close
+        # would be reported as "the loop is still finishing"
+        thread.join(self._square_off_join_timeout if square_off else self._join_timeout)
         if thread.is_alive():
             LOGGER.error("the bot did not stop within %.0fs", self._join_timeout)
             return {
@@ -253,6 +266,14 @@ class BotService:
                 ),
             }
         LOGGER.info("bot stopped from the dashboard")
+        outcome = None
+        if square_off:
+            try:
+                outcome = orchestrator.describe().get("stop_square_off")
+            except Exception as exc:  # noqa: BLE001 - the report is best-effort
+                LOGGER.warning("could not read the stop square-off result: %s", exc)
+        if outcome:
+            return {"ok": True, "message": f"stopped — {outcome}", "square_off": outcome}
         return {"ok": True, "message": "stopped"}
 
     def square_off(self) -> dict[str, Any]:

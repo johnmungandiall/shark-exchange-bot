@@ -113,6 +113,14 @@ python -m unittest discover -s tests -t .   # the test suite
 Hold `Ctrl+C` once to stop: state is saved, the exit is graceful, and an open
 position is reported rather than silently abandoned.
 
+The dashboard's **Stop** button is the one that closes the book first: it squares
+off **every** open position (all pairs, including legs the bot did not open),
+waits for the account to read flat, and only then stops the bot. If a close is
+rejected it retries a few times and then says plainly that a position is still
+open — it never reports a clean square-off it could not achieve. `Ctrl+C` keeps
+the older behaviour (stop and report), so an interrupt can never surprise-close
+a live leg.
+
 ## 4a. Web dashboard
 
 ```

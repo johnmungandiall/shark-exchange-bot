@@ -162,6 +162,21 @@ class PaperBroker:
         self._position = None
         return True
 
+    def open_positions(self) -> list[Position]:
+        """The paper account holds at most one simulated leg."""
+        return [] if self._position is None else [self._position]
+
+    def scan_positions(self) -> tuple[list[Position], int]:
+        """Paper records are always readable, so the unreadable count is 0."""
+        return self.open_positions(), 0
+
+    def close_all(self, reason: str = "square off every position") -> tuple[int, int]:
+        """Close the simulated leg, mirroring the live sweep's (sent, open)."""
+        if self._position is None:
+            return 0, 0
+        self.close(reason)
+        return 1, 0
+
     # ------------------------------------------------------------------ pnl
     @staticmethod
     def pnl_at(position: Position, price: float) -> float:

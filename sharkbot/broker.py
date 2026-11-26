@@ -372,25 +372,18 @@ class Broker:
         return position
 
     # ---------------------------------------------------------------- close
-    def close(self, reason: str = "strategy exit") -> bool:
-        """Square off the open position.  Returns True when the book is flat."""
-        position = self.open_position()
-        if position is None:
-            return True
-        if not position.position_id:
-            raise BrokerError(
-                "the open position has no positionId, so it cannot be reduced "
-                "safely — check the exchange UI"
-            )
-        self._cancel_open_orders()
-        # The exchange only reduces an EXISTING position when the order names it:
-        # ``placeType: POSITION`` plus ``positionId`` (documented on
-        # /v1/order/place-order).  Sending ``ORDER_FORM`` + ``reduceOnly``
-        # instead makes the exchange read it as a brand-new opening order for
-        # the full notional, which the wallet cannot margin — error 3018
-        # "Insufficient margin" on every square-off, so the position stays open
-        # forever and the bot can never take another trade.
-        payload = {
+    def _reduce_payload(self, position: Position) -> dict[str, Any]:
+        """The order that REDUCES one existing position.
+
+        The exchange only reduces an EXISTING position when the order names it:
+        ``placeType: POSITION`` plus ``positionId`` (documented on
+        /v1/order/place-order).  Sending ``ORDER_FORM`` + ``reduceOnly``
+        instead makes the exchange read it as a brand-new opening order for
+        the full notional, which the wallet cannot margin — error 3018
+        "Insufficient margin" on every square-off, so the position stays open
+        forever and the bot can never take another trade.
+        """
+        return {
             "placeType": "POSITION",
             "positionId": position.position_id,
             "quantity": position.quantity,
@@ -402,6 +395,18 @@ class Broker:
             "deviceType": self.device_type,
             "userCategory": self.user_category,
         }
+
+    def close(self, reason: str = "strategy exit") -> bool:
+        """Square off the open position.  Returns True when the book is flat."""
+        position = self.open_position()
+        if position is None:
+            return True
+        if not position.position_id:
+            raise BrokerError(
+                "the open position has no positionId, so it cannot be reduced "
+                "safely — check the exchange UI"
+            )
+        self._cancel_open_orders()
         LOGGER.info(
             "closing %s %s qty=%s (%s)",
             position.side,
@@ -410,10 +415,104 @@ class Broker:
             reason,
         )
         try:
-            self.client.place_order(payload)
+            self.client.place_order(self._reduce_payload(position))
         except SharkError as exc:
             raise BrokerError(f"exchange rejected the closing order: {exc}") from exc
         return self._await_flat()
+
+    def scan_positions(self) -> tuple[list[Position], int]:
+        """Every open position the account holds, plus how many were unreadable.
+
+        The second number is the whole point: a record the bot cannot parse is
+        **unknown**, not flat.  Silently dropping it would let the Stop flow
+        report a clean square-off while a real position is still open.
+        """
+        readable: list[Position] = []
+        unreadable = 0
+        for record in self.client.positions("OPEN"):
+            position = Position.from_payload(record)
+            if position is None:
+                unreadable += 1
+                LOGGER.warning("unreadable open position record: %r", record)
+                continue
+            readable.append(position)
+        return readable, unreadable
+
+    def open_positions(self) -> list[Position]:
+        """EVERY readable open position, across all pairs."""
+        readable, _unreadable = self.scan_positions()
+        return readable
+
+    def close_all(self, reason: str = "square off every position") -> tuple[int, int]:
+        """Send a reduce order for EVERY open position.  Returns (sent, still open).
+
+        Used by the Stop flow, which must leave the account flat before the
+        process exits.  It is deliberately separate from :meth:`close` (which is
+        the single tracked leg, with its PnL bookkeeping): this one sweeps
+        whatever the account still holds, including legs the bot did not open.
+
+        ``still_open`` is ``-1`` when the book could not be fully read — unknown
+        is never reported as "nothing left".
+        """
+        positions, unreadable = self.scan_positions()
+        if unreadable:
+            LOGGER.error(
+                "%d open position record(s) could not be read — they will NOT be "
+                "closed automatically; check the exchange UI",
+                unreadable,
+            )
+        if not positions:
+            return 0, (-1 if unreadable else 0)
+        self._cancel_open_orders()
+        sent = 0
+        for position in positions:
+            if not position.position_id:
+                LOGGER.error(
+                    "cannot reduce %s %s: no positionId (check the exchange UI)",
+                    position.side,
+                    position.symbol,
+                )
+                continue
+            LOGGER.info(
+                "closing %s %s qty=%s (%s)",
+                position.side,
+                position.symbol,
+                position.quantity,
+                reason,
+            )
+            try:
+                self.client.place_order(self._reduce_payload(position))
+            except SharkError as exc:
+                LOGGER.error(
+                    "exchange rejected the closing order for %s: %s",
+                    position.symbol,
+                    exc,
+                )
+                continue
+            sent += 1
+        self._await_flat_all()
+        try:
+            remaining, still_unreadable = self.scan_positions()
+        except SharkError as exc:
+            LOGGER.warning("could not re-read the position book: %s", exc)
+            return sent, -1
+        if still_unreadable:
+            return sent, -1
+        return sent, len(remaining)
+
+    def _await_flat_all(self, timeout: float = 8.0, interval: float = 0.5) -> bool:
+        """Wait until the WHOLE account is flat.  Unknown is not flat."""
+        deadline = self.clock() + timeout
+        while True:
+            try:
+                remaining, unreadable = self.scan_positions()
+                if not remaining and not unreadable:
+                    return True
+            except SharkError as exc:
+                LOGGER.warning("position book unreadable while waiting: %s", exc)
+            if self.clock() >= deadline:
+                return False
+            self.sleep(interval)
 
     def _cancel_open_orders(self) -> None:
         try:

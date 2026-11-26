@@ -173,6 +173,28 @@ class ServiceTests(unittest.TestCase):
         result = service.stop()
         self.assertTrue(result["ok"])
 
+    def test_stop_with_square_off_closes_the_open_position_first(self):
+        """The requested flow, through the service the dashboard calls."""
+        service = make_service(self.tmp)
+        self.addCleanup(service.stop)
+        self.assertTrue(service.start(live=False)["ok"])
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not service.running:
+            time.sleep(0.02)
+        self.assertTrue(service.running, "the loop thread did not start")
+
+        orchestrator = service.orchestrator
+        broker = orchestrator.broker
+        broker.update_mark(1000.0)
+        broker.open("LONG", 1000.0)
+
+        result = service.stop(square_off=True)
+
+        self.assertTrue(result["ok"], result.get("message"))
+        self.assertFalse(service.running)
+        self.assertIsNone(broker.open_position())          # squared off first
+        self.assertEqual(result.get("square_off"), "squared off")
+
     def test_square_off_when_flat_reports_nothing_to_close(self):
         service = make_service(self.tmp)
         result = service.square_off()

@@ -357,9 +357,10 @@ class UiParamsEndpointTests(unittest.TestCase):
         with urllib.request.urlopen(self.base + "/", timeout=5) as response:
             html = response.read().decode()
         self.assertIn("Strategy inputs", html)
-        self.assertIn("btnApplyParams", html)
-        # the page posts through act("params", …), which builds "/api/params"
-        self.assertIn('act("params"', html)
+        # the panel is applied through the one "Apply all settings" button, and
+        # the strategy inputs travel in the import body's "params" block
+        self.assertIn("btnApplySettings", html)
+        self.assertIn("params: collected[0].body", html)
 
 
 class FeasibilityTests(unittest.TestCase):

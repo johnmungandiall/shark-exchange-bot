@@ -43,6 +43,10 @@ LOGGER = logging.getLogger("sharkbot.orchestrator")
 # how long to wait before retrying a failed square-off
 CLOSE_RETRY_BACKOFF_S = (0.0, 1.0, 2.0, 5.0, 10.0)
 
+# a Stop must never turn into an unbounded close loop; the exchange allows one
+# position per pair, so this is already generous headroom for stray legs
+MAX_POSITIONS_TO_CLOSE = 5
+
 
 def _money(value: float) -> str:
     return f"{value:+.2f}"
@@ -111,6 +115,8 @@ class Orchestrator:
 
         # --- cooperative control + telemetry (used by the web UI) ---------
         self._stop_requested = False
+        self._square_off_on_stop = False
+        self._stop_square_off_result: str | None = None
         self._force_square_off = False
         self._cycles = 0
         self.last_action: str | None = None
@@ -264,6 +270,12 @@ class Orchestrator:
                 self._sleep_interruptible(self.config.poll_interval_s)
             if self._stop_requested:
                 LOGGER.warning("stop requested — leaving the loop")
+                # The Stop flow: every open position is squared off ON THIS
+                # THREAD first, and only then does the loop exit.  Ctrl+C does
+                # NOT take this path (it reports the position instead), so the
+                # documented interrupt behaviour is unchanged.
+                if self._square_off_on_stop:
+                    self._stop_square_off_result = self._square_off_before_stop()
         except KeyboardInterrupt:
             LOGGER.warning("interrupted — saving state and shutting down")
             print()
@@ -635,6 +647,7 @@ class Orchestrator:
             "trades": self.trades,
             "ladder_rung": self.guards.ladder.rung,
             "halted": self._halted_reason,
+            "stop_square_off": self._stop_square_off_result,
             "engine": self.engine.describe(),
         }
 
@@ -658,9 +671,116 @@ class Orchestrator:
         self.log(f"strategy inputs updated: {describe_params(params)}")
         return params_dict(params)
 
-    def request_stop(self) -> None:
-        """Ask the loop to finish the current cycle and exit (thread-safe)."""
+    def request_stop(self, *, square_off: bool = False) -> None:
+        """Ask the loop to finish the current cycle and exit (thread-safe).
+
+        With ``square_off=True`` (the dashboard's Stop button) the loop first
+        closes every open position and only then stops.  The default keeps the
+        old behaviour — stop and REPORT the position — so an interrupt can
+        never surprise-close a live leg.
+        """
+        self._square_off_on_stop = bool(square_off)
         self._stop_requested = True
+
+    # -------------------------------------------------- stop: square off first
+    def _stop_flow_flat(self) -> bool:
+        """True only when the book is READABLY flat.  Unknown is not flat.
+
+        The Stop flow must leave the ACCOUNT flat, so the check asks for every
+        open position (all pairs), not just the one this bot trades.  A broker
+        without the sweep falls back to the single-leg quantity.
+        """
+        try:
+            lister = getattr(self.broker, "scan_positions", None)
+            if callable(lister):
+                readable, unreadable = lister()
+                return not readable and not unreadable
+            lister = getattr(self.broker, "open_positions", None)
+            if callable(lister):
+                return not lister()
+            return self.broker.flat_quantity() == 0.0
+        except Exception as exc:  # noqa: BLE001 - an unreadable book is unknown
+            LOGGER.warning("stop flow: position book unreadable (%s)", exc)
+            return False
+
+    def _close_every_position(self, reason: str) -> str:
+        """Close EVERY open position, then record each close in the PnL book.
+
+        The sweep itself belongs to the broker (it can see legs on other pairs
+        that this bot's engine knows nothing about); the orchestrator's job is
+        to keep the strategy book honest afterwards — the tracked leg is flat,
+        the engine is reset, and the state stops believing a position is open.
+        """
+        closer = getattr(self.broker, "close_all", None)
+        if not callable(closer):
+            last = self._close_position(reason)
+            self.engine.reset()
+            return last
+
+        position = None
+        try:
+            position = self.broker.open_position()
+        except Exception as exc:  # noqa: BLE001 - best-effort PnL bookkeeping
+            LOGGER.warning("stop flow: could not read the tracked position (%s)", exc)
+
+        try:
+            sent, still_open = closer(reason)
+        except BrokerError as exc:
+            LOGGER.error("stop flow: the close-all sweep failed (%s)", exc)
+            return f"close-failed: {exc}"
+
+        if sent:
+            # book the tracked leg's result exactly once, so realised PnL and the
+            # trade count stay correct after a stop
+            self.engine.set_flat_suppressed(True)
+            if position is not None:
+                self._record_result(position, self._last_mark, reason)
+            self._close_attempts = 0
+            self._close_not_before = 0.0
+            self.state.believed_open_side = None
+            self.state.believed_quantity = None
+            self._cache_position(None)
+            self.engine.reset()
+
+        if still_open == 0:
+            return f"closed {sent} position(s)" if sent != 1 else "closed 1 position"
+        if still_open < 0:
+            return f"closing {sent} position(s) — the book could not be re-read"
+        return f"close-unsettled ({still_open} still open)"
+
+    def _square_off_before_stop(self) -> str:
+        """Close the position(s) BEFORE the process stops, then report.
+
+        Bounded retries (the same backoff a failed square-off already uses): a
+        rejected or unsettled close must not be silently abandoned, and it must
+        not spin forever either — after the last attempt the bot says plainly
+        that the position is still open.
+        """
+        LOGGER.warning("stop flow: squaring off EVERY open position before stopping")
+        self.engine.set_flat_suppressed(True)
+        outcome = "nothing to close"
+        for attempt, delay in enumerate(CLOSE_RETRY_BACKOFF_S[:3]):
+            if delay:
+                self.sleep(delay)
+            if self._stop_flow_flat():
+                outcome = "flat"
+                break
+            last = self._close_every_position("stop — square off before shutdown")
+            LOGGER.info("stop flow: square-off attempt %d -> %s", attempt + 1, last)
+            outcome = last
+        self.engine.reset()
+        self.engine.set_flat_suppressed(False)
+        self.state.believed_open_side = None
+        self.state.believed_quantity = None
+        self._cache_position(None)
+        if self._stop_flow_flat():
+            LOGGER.warning("stop flow: every position is closed — stopping now")
+            return "squared off"
+        LOGGER.error(
+            "stop flow: the position could NOT be closed — stopping anyway. "
+            "Check the exchange UI; run close-all if a leg is still open."
+        )
+        return f"square-off failed ({outcome})"
 
     def request_square_off(self) -> None:
         """Queue a square-off on the bot's own thread (never on the UI's)."""
@@ -759,6 +879,7 @@ class Orchestrator:
             "price_precision": self._price_precision,
             "feasibility": self.feasibility(),
             "halted": self._halted_reason,
+            "stop_square_off": self._stop_square_off_result,
             "last_action": self.last_action,
             "last_error": self.last_error,
             "started_at": self._started_at,

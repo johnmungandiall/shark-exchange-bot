@@ -152,6 +152,79 @@ class BrokerSizingTests(unittest.TestCase):
         self.assertAlmostEqual(broker.quantity_for_price(1000.0), 5.0)
 
 
+class FakeLiveClient:
+    """A client that answers the position/order calls the close sweep needs."""
+
+    def __init__(self, positions=None):
+        self.open = list(positions or [])
+        self.placed = []
+        self.cancelled = 0
+
+    def positions(self, status="OPEN", symbol=None):
+        return [dict(p) for p in self.open]
+
+    def open_orders(self, symbol=None):
+        return [{"id": "1"}]
+
+    def cancel_all_orders(self):
+        self.cancelled += 1
+        return {"ok": True}
+
+    def place_order(self, payload):
+        self.placed.append(payload)
+        # a reduce order for this position id removes it from the book
+        self.open = [
+            p for p in self.open
+            if str(p.get("positionId")) != str(payload.get("positionId"))
+        ]
+        return {"ok": True}
+
+
+class BrokerCloseAllTests(unittest.TestCase):
+    def make(self, positions=None):
+        client = FakeLiveClient(positions)
+        broker = Broker(
+            client,
+            symbol="SOLINR",
+            rules=SOLINR,
+            fixed_quantity=1.0,
+            sleep=lambda _s: None,
+        )
+        return broker, client
+
+    def test_close_all_reduces_every_position(self):
+        broker, client = self.make([
+            {"positionId": "p1", "contractPair": "SOLINR", "quantity": "1", "positionType": "LONG"},
+            {"positionId": "p2", "contractPair": "BTCINR", "quantity": "2", "positionType": "SHORT"},
+        ])
+        self.assertEqual(len(broker.open_positions()), 2)
+        sent, still_open = broker.close_all()
+        self.assertEqual(sent, 2)
+        self.assertEqual(still_open, 0)
+        self.assertEqual(len(client.placed), 2)
+        # each reduce order NAMES its position — ORDER_FORM+reduceOnly is rejected
+        # by the exchange as a fresh opening order
+        self.assertTrue(all(o["placeType"] == "POSITION" for o in client.placed))
+        self.assertEqual({o["positionId"] for o in client.placed}, {"p1", "p2"})
+        self.assertEqual(broker.open_positions(), [])
+
+    def test_close_all_on_a_flat_book_sends_nothing(self):
+        broker, client = self.make([])
+        self.assertEqual(broker.close_all(), (0, 0))
+        self.assertEqual(client.placed, [])
+
+    def test_an_unreadable_record_is_never_reported_as_flat(self):
+        # a record the bot cannot parse is UNKNOWN, not flat: reporting "nothing
+        # to close" would abandon a real position
+        broker, client = self.make([{"contractPair": "SOLINR", "quantity": "abc"}])
+        readable, unreadable = broker.scan_positions()
+        self.assertEqual(readable, [])
+        self.assertEqual(unreadable, 1)
+        sent, still_open = broker.close_all()
+        self.assertEqual(sent, 0)
+        self.assertEqual(still_open, -1)  # unknown, never 0
+
+
 class PaperBrokerTests(unittest.TestCase):
     def make(self, **overrides):
         kwargs = dict(
@@ -217,6 +290,15 @@ class PaperBrokerTests(unittest.TestCase):
         wallet = broker.wallet()
         self.assertTrue(wallet["paper"])
         self.assertAlmostEqual(float(wallet["walletBalance"]), 10_000.0)
+
+    def test_close_all_flattens_the_simulated_leg(self):
+        broker = self.make()
+        self.assertEqual(broker.close_all(), (0, 0))  # nothing open
+        broker.open("LONG", 1000.0)
+        broker.update_mark(1010.0)
+        self.assertEqual(broker.close_all(), (1, 0))
+        self.assertIsNone(broker.open_position())
+        self.assertEqual(broker.open_positions(), [])
 
 
 if __name__ == "__main__":

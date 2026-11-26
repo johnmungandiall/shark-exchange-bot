@@ -1245,7 +1245,7 @@ async function act(action, body, onOk) {
     if (!payload.ok) {
       showNotice("err", "Could not " + action + ": " + (payload.message || "unknown error"));
     } else if (onOk) {
-      onOk();
+      onOk(payload);
     }
   } catch (err) {
     showNotice("err", "Request failed: " + (err && err.message ? err.message : err));
@@ -1287,16 +1287,28 @@ $("btnStart").addEventListener("click", async () => {
 });
 $("btnStop").addEventListener("click", async () => {
   const pos = currentState && currentState.bot && currentState.bot.position;
-  if (pos) {
-    const ok = await askConfirm(
-      "Stop the bot?",
-      "A position is open (" + pos.side + " " + pos.quantity + " " + pos.symbol + "). Stopping leaves it open — it will not be closed automatically.",
-      "Stop",
-      true
+  const body = pos
+    ? "A position is open (" + pos.side + " " + pos.quantity + " " + pos.symbol + ").\n\n" +
+      "Stop squares off EVERY open position first, then stops the bot."
+    : "No position is open. Every open position is squared off first, then the bot stops.";
+  const ok = await askConfirm(
+    pos ? "Square off and stop?" : "Stop the bot?",
+    body,
+    pos ? "Square off & stop" : "Stop",
+    !!pos
+  );
+  if (!ok) return;
+  showNotice("warn", "Squaring off every position, then stopping…");
+  act("stop", { square_off: true }, (payload) => {
+    const result = (payload && payload.square_off) ||
+      (currentState && currentState.bot && currentState.bot.stop_square_off);
+    showNotice(
+      "ok",
+      result
+        ? "Stop flow: " + result + ". Bot stopped."
+        : "Bot stopped — square off finished."
     );
-    if (!ok) return;
-  }
-  act("stop", {});
+  });
 });
 $("btnClose").addEventListener("click", () => {
   act("square-off", {});
