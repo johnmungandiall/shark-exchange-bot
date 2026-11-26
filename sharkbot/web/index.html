@@ -553,6 +553,7 @@
 
 <footer>
   Local dashboard — bound to 127.0.0.1. Paper mode places no orders.
+  Version <span id="versionLabel">—</span>
 </footer>
 
 <script>
@@ -685,6 +686,7 @@ function render(data) {
 
   const cfg = bot || data.config || {};
   setText("symbolChip", cfg.symbol || "—");
+  setText("versionLabel", data.version || "—");
 
   document.body.classList.toggle("live", live);
   document.title = live ? "⚠ LIVE — Index Cross" : "Index Cross";

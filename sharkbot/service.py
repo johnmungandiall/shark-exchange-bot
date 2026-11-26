@@ -33,6 +33,7 @@ from .symbolsettings import (
     symbol_settings_view,
     validate_symbol_updates,
 )
+from . import __version__
 from .state import StateStore
 from .tunables import apply_tunables, params_dict, tunables_view
 
@@ -638,6 +639,7 @@ class BotService:
         orchestrator = self._orchestrator
         payload: dict[str, Any] = {
             "server_time": self._clock(),
+            "version": __version__,
             "running": self.running,
             "config": {
                 "symbol": self.config.symbol,
