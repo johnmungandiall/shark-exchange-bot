@@ -252,10 +252,10 @@ def load_config(
         entry_zone_pct=_as_float(env, "INDEX_CROSS_ENTRY_ZONE_PCT", 0.1),
         entry_zone_timeout_s=_as_float(env, "INDEX_CROSS_ENTRY_ZONE_TIMEOUT_SECONDS", 5.0),
         entry_delay_s=_as_float(env, "STRATEGY_DELAY_ICX_ENTRY_MS", 100.0) / 1000.0
-        if _as_bool(env, "STRATEGY_DELAY_ICX_ENTRY_ENABLED", True)
+        if _as_bool(env, "STRATEGY_DELAY_ICX_ENTRY_ENABLED", False)
         else 0.0,
         exit_delay_s=_as_float(env, "STRATEGY_DELAY_ICX_EXIT_MS", 100.0) / 1000.0
-        if _as_bool(env, "STRATEGY_DELAY_ICX_EXIT_ENABLED", True)
+        if _as_bool(env, "STRATEGY_DELAY_ICX_EXIT_ENABLED", False)
         else 0.0,
         flip_on_opposite=_as_bool(env, "INDEX_CROSS_FLIP_ON_OPPOSITE_ENABLED", False),
         side_mode=SideMode.parse(env.get("INDEX_CROSS_SIDE_MODE", "both")),

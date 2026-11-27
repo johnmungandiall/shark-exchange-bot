@@ -102,8 +102,8 @@ class EngineParams:
     seed_ticks: int = 1
     entry_zone_pct: float = 0.01
     entry_zone_timeout_s: float = 5.0
-    entry_delay_s: float = 0.1
-    exit_delay_s: float = 0.1
+    entry_delay_s: float = 0.0
+    exit_delay_s: float = 0.0
     flip_on_opposite: bool = False
     side_mode: SideMode = SideMode.BOTH
 
