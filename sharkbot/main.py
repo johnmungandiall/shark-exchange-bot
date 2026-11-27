@@ -254,8 +254,16 @@ def cmd_run(config: BotConfig, cycles: int | None = None) -> int:
     """Run the bot loop.  Paper unless ``config.live`` is set."""
     client, broker = build_clients(config, live=config.live)
     if config.feed_transport == "websocket":
-        feed = SocketPriceFeed(config.symbol, clock=time.time)
-        feed.start()
+        try:
+            import socketio  # noqa: F401 - only needed by SocketPriceFeed
+        except ImportError as exc:
+            LOGGER.warning(
+                "websocket feed unavailable (%s) — falling back to REST polling", exc
+            )
+            feed = PriceFeed(client, config.symbol, clock=time.time)
+        else:
+            feed = SocketPriceFeed(config.symbol, clock=time.time)
+            feed.start()
     else:
         feed = PriceFeed(client, config.symbol, clock=time.time)
     orchestrator = Orchestrator(

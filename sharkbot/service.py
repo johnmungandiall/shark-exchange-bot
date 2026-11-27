@@ -334,8 +334,17 @@ class BotService:
             try:
                 client, broker = self._builder(want_live)
                 if self.config.feed_transport == "websocket":
-                    feed = SocketPriceFeed(self.config.symbol, clock=self._clock)
-                    feed.start()
+                    try:
+                        import socketio  # noqa: F401 - only needed by SocketPriceFeed
+                    except ImportError as exc:
+                        LOGGER.warning(
+                            "websocket feed unavailable (%s) — falling back to REST polling",
+                            exc,
+                        )
+                        feed = PriceFeed(client, self.config.symbol, clock=self._clock)
+                    else:
+                        feed = SocketPriceFeed(self.config.symbol, clock=self._clock)
+                        feed.start()
                 else:
                     feed = PriceFeed(client, self.config.symbol, clock=self._clock)
                 orchestrator = Orchestrator(
