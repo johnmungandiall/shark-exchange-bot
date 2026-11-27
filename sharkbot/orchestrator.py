@@ -507,7 +507,14 @@ class Orchestrator:
         if self.live:
             reader = getattr(self.broker, "realised_pnl_for", None)
             if callable(reader):
-                return reader(position.position_id, symbol=position.symbol)
+                # A short bounded wait, not an 8s block: the exchange settles the
+                # close quickly, and any figure still missing here is corrected by
+                # _reconcile_realised() on the next cycle.  A long synchronous
+                # poll here stalls the whole loop after every exit, which is
+                # exactly the delay that costs ticks (and money).
+                return reader(
+                    position.position_id, symbol=position.symbol, timeout=2.0
+                )
             LOGGER.warning(
                 "this broker cannot report a settled result — the P&L for %s stays "
                 "unknown",

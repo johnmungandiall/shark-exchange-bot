@@ -136,6 +136,14 @@ class SocketPriceFeed:
         self._lock = threading.Lock()
         self._sio: Any = None
         self._thread: threading.Thread | None = None
+        self._supervisor: threading.Thread | None = None
+        self._closed = False
+        # Connection-alive maintainer: check every N seconds, and force a
+        # reconnect when the socket is down or has been silent (no tick) for
+        # too long, so a dead connection cannot silently starve the feed.
+        self._check_interval_s = 10.0
+        self._stale_after_s = 30.0
+        self._last_tick_at = 0.0
 
     # ------------------------------------------------------------- lifecycle
     def start(self) -> None:
@@ -149,6 +157,7 @@ class SocketPriceFeed:
 
     def stop(self) -> None:
         """Close the socket connection (best effort)."""
+        self._closed = True
         sio = self._sio
         if sio is not None:
             try:
@@ -211,10 +220,61 @@ class SocketPriceFeed:
             if tick is not None:
                 with self._lock:
                     self._latest = tick
+                    self._last_tick_at = time.time()
 
+        connected = False
         try:
             sio.connect(self.url, transports=["websocket"], wait_timeout=10)
-            sio.wait()
+            self.last_error = None
+            connected = True
         except Exception as exc:  # noqa: BLE001 - surfaced on read()/logs
             self.last_error = f"socket error: {exc}"
             LOGGER.warning(self.last_error)
+
+        # Keep the connection alive in the background: reconnect when it drops
+        # or goes silent, even if the first connect attempt above failed.
+        self._supervisor = threading.Thread(
+            target=self._supervise, args=(sio,), name="sharkbot-feed-keepalive", daemon=True
+        )
+        self._supervisor.start()
+        if connected:
+            sio.wait()
+
+    def _supervise(self, sio: Any) -> None:
+        """Connection-alive maintainer: monitor and reconnect the socket.
+
+        Runs for the life of the feed.  Every ``_check_interval_s`` seconds it
+        checks whether the socket is still connected and actually delivering
+        ticks.  A dropped connection (or a connected socket that has not
+        produced a tick within ``_stale_after_s``) is torn down and reconnected
+        with a short backoff, so a dead link cannot silently keep the feed
+        empty.
+        """
+        while not self._closed:
+            time.sleep(self._check_interval_s)
+            if self._closed:
+                break
+            try:
+                connected = bool(sio.connected)
+            except Exception:  # noqa: BLE001 - treat a broken state as down
+                connected = False
+            stale = connected and self._last_tick_at > 0 and (
+                time.time() - self._last_tick_at
+            ) > self._stale_after_s
+            if connected and not stale:
+                continue
+            reason = "stale (no tick received)" if stale else "disconnected"
+            LOGGER.warning("feed websocket %s — reconnecting", reason)
+            self.last_error = f"socket {reason}; reconnecting"
+            try:
+                sio.disconnect()
+            except Exception:  # noqa: BLE001 - best effort before reconnect
+                pass
+            try:
+                sio.connect(self.url, transports=["websocket"], wait_timeout=10)
+                self.last_error = None
+                LOGGER.info("feed websocket reconnected")
+            except Exception as exc:  # noqa: BLE001 - surfaced on read()/logs
+                self.last_error = f"socket reconnect error: {exc}"
+                LOGGER.warning(self.last_error)
+                time.sleep(2.0)
