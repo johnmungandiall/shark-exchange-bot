@@ -145,6 +145,13 @@ class UiServer:
                 return {"ok": False, "message": "symbol_settings must be an object"}
             values = body.get("symbol_settings", body)
             return self.service.update_symbol_settings(values)
+        if name == "api-settings":
+            values = (
+                body.get("api_settings")
+                if isinstance(body.get("api_settings"), dict)
+                else body
+            )
+            return self.service.update_api_settings(values)
         if name == "import":
             return self.service.import_settings(body)
         return {"ok": False, "message": f"unknown action {name!r}"}

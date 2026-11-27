@@ -331,15 +331,18 @@ def cmd_ui(
 
     # A separate read-only client for the order history, so polling the
     # dashboard never touches the trading client's clock sync or rate budget.
-    history_client = SharkClient(
-        config.api_key,
-        config.api_secret,
-        config.api_base,
-        timeout=config.request_timeout_s,
-    )
+    # It is rebuilt on every fetch from the CURRENT config, so credentials
+    # added later via the Config button are picked up without a restart.
+    def make_history_client() -> SharkClient:
+        return SharkClient(
+            config.api_key,
+            config.api_secret,
+            config.api_base,
+            timeout=config.request_timeout_s,
+        )
 
     def fetch_recent_orders() -> list[dict]:
-        payload = history_client.get(
+        payload = make_history_client().get(
             "/v1/order/order-history",
             {"symbol": config.symbol, "sortOrder": "desc", "pageSize": "12"},
         )
@@ -347,10 +350,10 @@ def cmd_ui(
         return rows if isinstance(rows, list) else []
 
     def fetch_wallet() -> dict:
-        return history_client.futures_wallet(config.margin_asset)
+        return make_history_client().futures_wallet(config.margin_asset)
 
     def fetch_symbols() -> list[str]:
-        info = history_client.exchange_info(config.margin_asset)
+        info = make_history_client().exchange_info(config.margin_asset)
         contracts = info.get("contracts") if isinstance(info, dict) else None
         if not isinstance(contracts, list):
             return []
@@ -370,7 +373,7 @@ def cmd_ui(
         rather than dropping the contract — an unreadable price must never make
         a tradeable pair disappear from the picker.
         """
-        info = history_client.exchange_info(config.margin_asset)
+        info = make_history_client().exchange_info(config.margin_asset)
         contracts = info.get("contracts") if isinstance(info, dict) else None
         if not isinstance(contracts, list):
             return []
@@ -390,7 +393,7 @@ def cmd_ui(
                 "change_pct": None,
             }
             try:
-                ticker = history_client.ticker(symbol)
+                ticker = make_history_client().ticker(symbol)
             except Exception:  # noqa: BLE001 - the row stays, its numbers do not
                 ticker = {}
             if isinstance(ticker, dict):
@@ -468,7 +471,13 @@ def main(argv: list[str] | None = None) -> int:
     verbose = bool(getattr(args, "verbose", False))
 
     try:
-        config = load_config(live_override=True if getattr(args, "live", False) else None)
+        config = load_config(
+            live_override=True if getattr(args, "live", False) else None,
+            # the dashboard must start even before API credentials exist, so the
+            # operator can add them via the Config button; every other command
+            # still requires them at startup.
+            require_credentials=(command != "ui"),
+        )
     except ConfigError as exc:
         print(f"Configuration error: {exc}")
         print("Fill in .env (see .env.example) and try again.")

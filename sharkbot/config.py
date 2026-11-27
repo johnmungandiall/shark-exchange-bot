@@ -136,11 +136,11 @@ class BotConfig:
     state_file: Path = PROJECT_ROOT / "state" / "bot-state.json"
     log_file: Path = PROJECT_ROOT / "state" / "bot.log"
 
-    def validate(self) -> None:
-        if not self.api_key or not self.api_secret:
+    def validate(self, *, require_credentials: bool = True) -> None:
+        if require_credentials and (not self.api_key or not self.api_secret):
             raise ConfigError(
-                "API_KEY and SECRET_KEY are empty — fill them in .env "
-                "(see .env.example)"
+                "API credentials are not configured — open the dashboard, use the "
+                "Config button to add your Shark Exchange API key and secret"
             )
         if self.leverage < 1 or self.leverage > 100:
             raise ConfigError(f"leverage must be between 1 and 100, got {self.leverage}")
@@ -233,7 +233,12 @@ def _api_base(env: dict[str, str]) -> str:
     return DEFAULT_API_BASE
 
 
-def load_config(env_file: Path | None = None, live_override: bool | None = None) -> BotConfig:
+def load_config(
+    env_file: Path | None = None,
+    live_override: bool | None = None,
+    *,
+    require_credentials: bool = True,
+) -> BotConfig:
     """Build the config from ``.env`` + the process environment."""
     file_values = _load_dotenv(env_file or (PROJECT_ROOT / ".env"))
     env: dict[str, str] = {**file_values, **{k: v for k, v in os.environ.items() if v}}
@@ -258,8 +263,8 @@ def load_config(env_file: Path | None = None, live_override: bool | None = None)
 
     fixed_qty_raw = env.get("FIXED_QUANTITY", "").strip()
     config = BotConfig(
-        api_key=(env.get("API_KEY") or "").strip(),
-        api_secret=(env.get("SECRET_KEY") or env.get("API_SECRET") or "").strip(),
+        api_key="",
+        api_secret="",
         api_base=_api_base(env),
         symbol=(env.get("SYMBOL") or "XAUINR").strip().upper(),
         margin_asset=(env.get("MARGIN_ASSET") or "INR").strip().upper(),
@@ -295,5 +300,24 @@ def load_config(env_file: Path | None = None, live_override: bool | None = None)
         live=bool(live_override) if live_override is not None else _as_bool(env, "LIVE", False),
         trading_window=_parse_window(env.get("TRADING_WINDOW")),
     )
-    config.validate()
+    # API credentials come ONLY from the dashboard's Config button (saved state),
+    # never from the environment — so a deleted .env cannot silently swap in old
+    # keys.  Unsaved => empty => non-UI commands refuse with a clear message.
+    saved_credentials = _saved_api_credentials(config.state_file)
+    if saved_credentials.get("api_key"):
+        config.api_key = saved_credentials["api_key"]
+    if saved_credentials.get("api_secret"):
+        config.api_secret = saved_credentials["api_secret"]
+
+    config.validate(require_credentials=require_credentials)
     return config
+
+
+def _saved_api_credentials(state_file: Path) -> dict[str, str]:
+    """The credentials saved via the dashboard's Config button, if any."""
+    try:
+        from .state import StateStore
+        state = StateStore(state_file).load()
+    except Exception:  # noqa: BLE001 - a broken state file means "not saved"
+        return {}
+    return dict(state.api_params or {})

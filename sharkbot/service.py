@@ -39,6 +39,11 @@ from .symbolsettings import (
     symbol_settings_view,
     validate_symbol_updates,
 )
+from .apisettings import (
+    apply_to_config as apply_api_to_config,
+    api_settings_view,
+    validate_api_updates,
+)
 from . import __version__
 from .state import StateStore
 from .tunables import apply_tunables, params_dict, tunables_view
@@ -215,6 +220,17 @@ class BotService:
             except (ValueError, TypeError) as exc:
                 LOGGER.warning("saved symbol is unusable (%s) — keeping env default", exc)
 
+        if state.api_params:
+            try:
+                apply_api_to_config(
+                    self.config, validate_api_updates(state.api_params)
+                )
+                restored["api_settings"] = api_settings_view(self.config)
+            except (ValueError, TypeError) as exc:
+                LOGGER.warning(
+                    "saved API credentials are unusable (%s) — keeping env defaults", exc
+                )
+
         if state.round_params:
             try:
                 apply_round_to_config(
@@ -253,6 +269,12 @@ class BotService:
     def start(self, *, live: bool | None = None) -> dict[str, Any]:
         """Start the bot loop in a background thread."""
         want_live = self.config.live if live is None else bool(live)
+        if not self.config.api_key or not self.config.api_secret:
+            self.last_start_error = (
+                "API credentials are not configured — use the Config button in "
+                "the dashboard first"
+            )
+            return {"ok": False, "message": self.last_start_error}
         with self._lock:
             if self.running:
                 return {"ok": False, "message": "the bot is already running"}
@@ -288,6 +310,16 @@ class BotService:
                 except (ValueError, TypeError):
                     LOGGER.warning(
                         "saved symbol is unusable — keeping env default"
+                    )
+            saved_api = StateStore(self.config.state_file).load().api_params
+            if saved_api:
+                try:
+                    apply_api_to_config(
+                        self.config, validate_api_updates(saved_api)
+                    )
+                except (ValueError, TypeError):
+                    LOGGER.warning(
+                        "saved API credentials are unusable — keeping env defaults"
                     )
             saved_round = StateStore(self.config.state_file).load().round_params
             if saved_round:
@@ -676,6 +708,40 @@ class BotService:
             "symbol_settings": values,
         }
 
+    def update_api_settings(self, updates: object) -> dict[str, Any]:
+        """Validate, apply to config and persist exchange API credentials.
+
+        A partial edit: blank/absent fields keep the current value, so saving a
+        new key never forces re-typing the secret.  The credentials bind when
+        the client is built (a start), so this is saved for the next start; the
+        live config is updated so a stop → start uses it at once.
+        """
+        try:
+            values = validate_api_updates(updates)
+        except (ValueError, TypeError) as exc:
+            return {"ok": False, "message": str(exc)}
+
+        apply_api_to_config(self.config, values)
+
+        store = StateStore(self.config.state_file)
+        state = store.load()
+        saved = dict(state.api_params or {})
+        saved.update(values)
+        state.api_params = saved
+        try:
+            store.save(state)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "message": f"could not save the API credentials: {exc}",
+            }
+        LOGGER.info("API credentials saved (next start)")
+        return {
+            "ok": True,
+            "message": "saved — the next start uses these credentials",
+            "api_settings": api_settings_view(self.config),
+        }
+
     def refresh_symbols(self) -> None:
         """Refresh the listed-pair cache.  Never raises, never blocks the loop."""
         if self._symbols_fetcher is None:
@@ -973,6 +1039,7 @@ class BotService:
                 "api_base": self.config.api_base,
             },
             "order_settings": order_settings_view(self.config),
+            "api_settings": api_settings_view(self.config),
             "ladder_settings": ladder_settings_view(self.config),
             "round_settings": round_settings_view(self.config),
             "symbol_settings": symbol_settings_view(self.config),

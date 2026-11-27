@@ -577,6 +577,72 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(view["profit"], 75.0)
         self.assertEqual(view["pause_seconds"], 60.0)
 
+    def test_update_api_settings_applies_and_persists_and_masks(self):
+        service = make_service(self.tmp)
+        result = service.update_api_settings({"api_key": "new-key-1234", "api_secret": "s3cret"})
+        self.assertTrue(result["ok"], result.get("message"))
+        self.assertEqual(service.config.api_key, "new-key-1234")
+        self.assertEqual(service.config.api_secret, "s3cret")
+        # the snapshot never echoes the raw secret
+        view = service.snapshot()["api_settings"]
+        self.assertTrue(view["configured"])
+        self.assertNotIn("new-key-1234", view["api_key"])
+        self.assertNotIn("s3cret", view["api_secret"])
+        self.assertEqual(view["api_secret"], "•••cret")
+        # persisted for the next start
+        from sharkbot.state import StateStore
+
+        saved = StateStore(service.config.state_file).load().api_params
+        self.assertIsNotNone(saved)
+        self.assertEqual(saved["api_key"], "new-key-1234")
+        self.assertEqual(saved["api_secret"], "s3cret")
+
+    def test_update_api_settings_partial_edit_keeps_the_other_field(self):
+        service = make_service(self.tmp)
+        service.update_api_settings({"api_key": "k1", "api_secret": "s1"})
+        result = service.update_api_settings({"api_key": "k2"})
+        self.assertTrue(result["ok"], result.get("message"))
+        self.assertEqual(service.config.api_key, "k2")
+        self.assertEqual(service.config.api_secret, "s1")
+        saved = StateStore(service.config.state_file).load().api_params
+        self.assertEqual(saved, {"api_key": "k2", "api_secret": "s1"})
+
+    def test_update_api_settings_rejects_bad_values(self):
+        service = make_service(self.tmp)
+        self.assertFalse(service.update_api_settings({})["ok"])
+        self.assertFalse(service.update_api_settings({"api_key": ""})["ok"])
+        self.assertFalse(service.update_api_settings({"api_secret": ""})["ok"])
+        self.assertFalse(service.update_api_settings({"api_key": 123})["ok"])
+        self.assertFalse(service.update_api_settings({"api_key": True})["ok"])
+        self.assertFalse(service.update_api_settings({"api_key": "k", "bogus": "x"})["ok"])
+        # config untouched after a rejected edit
+        self.assertEqual(service.config.api_key, "k")
+        self.assertEqual(service.config.api_secret, "s")
+
+    def test_saved_api_settings_survive_a_restart(self):
+        first = make_service(self.tmp)
+        self.assertTrue(
+            first.update_api_settings({"api_key": "persist-key", "api_secret": "persist-secret"})["ok"]
+        )
+        restarted = make_service(self.tmp)
+        self.assertEqual(restarted.config.api_key, "persist-key")
+        self.assertEqual(restarted.config.api_secret, "persist-secret")
+        view = restarted.snapshot()["api_settings"]
+        self.assertTrue(view["configured"])
+        self.assertNotIn("persist-secret", view["api_secret"])
+
+    def test_corrupt_saved_api_block_is_skipped_not_fatal(self):
+        seed = make_service(self.tmp)
+        seed.update_api_settings({"api_key": "good", "api_secret": "good-secret"})
+        store = StateStore(self.tmp / "state.json")
+        state = store.load()
+        state.api_params = {"api_key": 123}
+        store.save(state)
+        restarted = make_service(self.tmp)  # must not raise
+        # the corrupt block is skipped, so the env default is kept
+        self.assertEqual(restarted.config.api_key, "k")
+        self.assertEqual(restarted.config.api_secret, "s")
+
     def test_update_symbol_settings_applies_and_persists(self):
         service = make_service(self.tmp)
         result = service.update_symbol_settings({"symbol": "btcinr"})

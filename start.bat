@@ -53,24 +53,11 @@ if not exist "sharkbot\__main__.py" (
     exit /b 1
 )
 
-rem --- 3. First run: create .env from the example -------------------
-if not exist ".env" (
-    if exist ".env.example" (
-        echo No .env found - creating one from .env.example.
-        copy /y ".env.example" ".env" >nul
-        echo.
-        echo IMPORTANT: open .env and fill in your real API_KEY and
-        echo SECRET_KEY before the bot can talk to the exchange.
-        echo.
-        start "" notepad ".env"
-        pause
-    ) else (
-        echo ERROR: no .env and no .env.example in this folder.
-        echo.
-        pause
-        exit /b 1
-    )
-)
+rem --- 3. Credentials ----------------------------------------------
+rem API credentials are NOT read from a .env file anymore. They are set
+rem in the dashboard: press "Config" in the header, enter your Shark
+rem Exchange API key and secret, then Save. No .env file is required to
+rem run the dashboard.
 
 rem --- 4. Start the dashboard ---------------------------------------
 echo Python  : %PY%
@@ -78,7 +65,8 @@ echo Port    : %PORT%
 echo Folder  : %CD%
 echo.
 echo The dashboard opens in your browser.
-echo Press Start on the page to begin - nothing trades on its own.
+echo Press Config to add your API key and secret, then Start on the page
+echo to begin - nothing trades on its own.
 echo Close this window or press Ctrl+C here to stop the dashboard.
 echo.
 
