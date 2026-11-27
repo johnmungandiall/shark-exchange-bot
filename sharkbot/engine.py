@@ -509,4 +509,6 @@ class IndexCrossEngine:
             "flat_suppressed": self.flat_suppressed,
             "last_price": self.last_price,
             "ticks": self.ticks,
+            "distinct": self.distinct,
+            "seed_ticks": self.params.seed_ticks,
         }

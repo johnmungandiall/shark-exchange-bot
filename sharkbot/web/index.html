@@ -97,6 +97,30 @@
     box-shadow: 0 0 0 2px rgba(88, 166, 255, .18);
   }
   .ribbon input:disabled { opacity: .5; }
+  /* schedule timer — shown in the ribbon while auto rounds are on */
+  .ribbon .rtimer {
+    display: flex; align-items: center; gap: 12px;
+    padding-left: 12px; border-left: 1px solid var(--line);
+  }
+  .ribbon .rtimer[hidden] { display: none; }
+  .rtimer .rt-block { display: flex; flex-direction: column; gap: 2px; }
+  .rtimer .rt-label {
+    font-size: 10px; font-weight: 700; letter-spacing: .5px;
+    text-transform: uppercase; color: var(--muted); white-space: nowrap;
+  }
+  .rtimer .rt-value {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .rtimer .rt-state {
+    font-size: 11px; font-weight: 700; padding: 3px 9px;
+    border-radius: 999px; border: 1px solid var(--line);
+    color: var(--muted); white-space: nowrap;
+  }
+  .rtimer .rt-state.warm { color: var(--amber); border-color: #57430f; background: #3a2d0d; }
+  .rtimer .rt-state.run { color: var(--green); border-color: #1c4d2b; background: #0f2a18; }
+  .rtimer .rt-state.rest { color: var(--blue); border-color: #1b3a5c; background: #0d2233; }
   .ribbon button { padding: 6px 11px; font-size: 12px; }
   .danger-zone { margin-left: 12px; padding-left: 16px; border-left: 1px solid var(--line); }
   header.live-mode { border-bottom: 2px solid var(--red); background: #1e1214; }
@@ -574,6 +598,17 @@
        title="Quick order sizing — applied at once, no need to open Settings">
     <div class="rfields" id="ribbonInputs"></div>
     <button type="button" id="btnRibbonApply" class="primary">Apply</button>
+    <div class="rtimer" id="ribbonTimer" hidden>
+      <span class="rt-block">
+        <span class="rt-label" id="rtStartLabel">Start</span>
+        <span class="rt-value" id="rtStartValue">—</span>
+      </span>
+      <span class="rt-block">
+        <span class="rt-label" id="rtStopLabel">Stop</span>
+        <span class="rt-value" id="rtStopValue">—</span>
+      </span>
+      <span class="rt-state" id="rtState">—</span>
+    </div>
   </div>
   <span class="spacer"></span>
   <div class="modeToggle" id="modeToggle" role="group" aria-label="Trading mode">
@@ -977,6 +1012,7 @@ function render(data) {
   renderLadderSettings(data);
   renderRoundSettings(data);
   renderRoundsCard(bot ? bot.rounds : null, data.round_settings || {});
+  renderRibbonTimer(data, bot);
   renderSymbolSettings(data);
   renderOrders(data);
 
@@ -2048,6 +2084,100 @@ function renderRoundsCard(live, saved) {
       pauseText
     );
   }
+}
+
+function renderRibbonTimer(data, bot) {
+  const box = $("ribbonTimer");
+  if (!box) return;
+  const saved = data.round_settings || {};
+  const live = bot && bot.rounds ? bot.rounds : null;
+  const enabled = live ? !!live.enabled : !!saved.enabled;
+  if (!enabled) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+
+  const mode = String((live ? live.mode : saved.mode) || "either").toLowerCase();
+  const seconds = Number(live ? live.seconds : saved.seconds) || 0;
+  const profit = Number(live ? live.profit : saved.profit) || 0;
+  const startAt = String((live ? live.start_at : saved.start_at) || "").slice(0, 5);
+  const timeOn = seconds > 0 && mode !== "profit";
+  const profitOn = profit > 0 && mode !== "time";
+
+  /* ---- when the next trading stretch begins (the "start" countdown) ---- */
+  let startLabel = "Start";
+  let startValue = "—";
+  if (!live) {
+    startLabel = startAt ? "Start at" : "Start";
+    startValue = startAt || "on bot start";
+  } else if (live.scheduled) {
+    startLabel = startAt ? "Start at " + startAt : "Start";
+    startValue = "in " + fmtCountdown(live.start_in_s);
+  } else if (live.resting) {
+    startLabel = "Rest";
+    startValue = "in " + fmtCountdown(live.rest_left_s);
+  } else if (live.trading) {
+    startValue = "trading now";
+  } else {
+    startValue = "…";
+  }
+  setText("rtStartLabel", startLabel);
+  setText("rtStartValue", startValue);
+
+  /* ---- when this round stops (the "stop" countdown) ---- */
+  let stopLabel = "Stop";
+  let stopValue = "—";
+  if (!timeOn) {
+    stopValue = profitOn ? "at " + fmtMoney(profit, false) + " profit" : "no limit";
+  } else if (live && live.trading && live.time_left_s !== null && live.time_left_s !== undefined) {
+    stopValue = "in " + fmtCountdown(live.time_left_s);
+    if (profitOn) stopValue += " · +" + fmtMoney(profit, false);
+  } else {
+    stopValue = fmtCountdown(seconds) + " / round";
+    if (profitOn) stopValue += " · +" + fmtMoney(profit, false);
+  }
+  setText("rtStopLabel", stopLabel);
+  setText("rtStopValue", stopValue);
+
+  /* ---- warmup: waiting, line forming, arming, in a trade, watching ---- */
+  let state = "warmup";
+  let tone = "warm";
+  if (!live) {
+    state = "saved";
+    tone = "";
+  } else if (live.scheduled) {
+    state = "warmup";
+    tone = "warm";
+  } else if (live.resting) {
+    state = "resting";
+    tone = "rest";
+  } else {
+    const eng = bot.engine || {};
+    if (eng.baseline === null || eng.baseline === undefined) {
+      const distinct = Math.max(0, Number(eng.distinct) || 0);
+      const need = Math.max(1, Number(eng.seed_ticks) || 1);
+      state = "warming up " + Math.min(distinct, need) + "/" + need;
+      tone = "warm";
+    } else if (eng.pending_entry) {
+      state = "arming " + String(eng.pending_entry).toUpperCase();
+      tone = "warm";
+    } else if (eng.side && eng.side !== "none") {
+      state = "in trade";
+      tone = "run";
+    } else {
+      state = "watching";
+      tone = "run";
+    }
+  }
+  const chip = $("rtState");
+  if (chip) {
+    chip.textContent = state;
+    chip.className = "rt-state" + (tone ? " " + tone : "");
+  }
+  box.title = startAt
+    ? "Auto rounds — the first round waits for " + startAt + ", then repeats."
+    : "Auto rounds — periodic start and stop.";
 }
 
 function renderRoundSettings(data) {
