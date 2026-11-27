@@ -93,6 +93,8 @@ class BotConfig:
     feed_giveup_s: float = 15.0
     price_freeze_s: float = 60.0
     request_timeout_s: float = 15.0
+    feed_transport: str = "websocket"  # "websocket" | "rest"
+    feed_url: str = "https://fawss.sharkexchange.in/"
 
     # --- strategy -----------------------------------------------------
     # The Index Cross playbook was written for an index with fractional
@@ -154,6 +156,10 @@ class BotConfig:
             raise ConfigError(
                 "POLL_INTERVAL_S below 0.5 s would break the 60 requests/minute "
                 "public endpoint limit"
+            )
+        if self.feed_transport not in {"websocket", "rest"}:
+            raise ConfigError(
+                f"FEED_TRANSPORT must be websocket or rest, got {self.feed_transport!r}"
             )
         if self.feed_gap_s <= 0 or self.feed_giveup_s <= 0:
             raise ConfigError("feed gap / give-up windows must be > 0")
@@ -268,6 +274,8 @@ def load_config(env_file: Path | None = None, live_override: bool | None = None)
         feed_giveup_s=_as_float(env, "FEED_GIVEUP_S", 15.0),
         price_freeze_s=_as_float(env, "PRICE_FREEZE_S", 60.0),
         request_timeout_s=_as_float(env, "REQUEST_TIMEOUT_S", 15.0),
+        feed_transport=(env.get("FEED_TRANSPORT") or "websocket").strip().lower(),
+        feed_url=(env.get("FEED_URL") or "https://fawss.sharkexchange.in/").strip(),
         engine=engine,
         adverse_stop_enabled=_as_bool(env, "ADVERSE_STOP_ENABLED", False),
         adverse_stop_pct=_as_float(env, "ADVERSE_STOP_PCT", 10.0),

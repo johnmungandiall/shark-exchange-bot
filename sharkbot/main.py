@@ -22,7 +22,7 @@ import time
 from .broker import Broker, BrokerError, ContractRules
 from .client import SharkClient, redact
 from .config import BotConfig, ConfigError, load_config
-from .feed import PriceFeed
+from .feed import PriceFeed, SocketPriceFeed
 from .orchestrator import Orchestrator
 from .paper import PaperBroker
 from .state import StateStore
@@ -253,7 +253,11 @@ def cmd_close_all(config: BotConfig) -> int:
 def cmd_run(config: BotConfig, cycles: int | None = None) -> int:
     """Run the bot loop.  Paper unless ``config.live`` is set."""
     client, broker = build_clients(config, live=config.live)
-    feed = PriceFeed(client, config.symbol, clock=time.time)
+    if config.feed_transport == "websocket":
+        feed = SocketPriceFeed(config.symbol, clock=time.time)
+        feed.start()
+    else:
+        feed = PriceFeed(client, config.symbol, clock=time.time)
     orchestrator = Orchestrator(
         config, client=client, broker=broker, feed=feed, guards=_build_guards(config)
     )

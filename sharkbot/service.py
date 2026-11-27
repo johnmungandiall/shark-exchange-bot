@@ -21,7 +21,7 @@ from collections import deque
 from typing import Any, Callable
 
 from .config import BotConfig
-from .feed import PriceFeed
+from .feed import PriceFeed, SocketPriceFeed
 from .orchestrator import Orchestrator
 from .ordersettings import apply_to_config, order_settings_view, validate_order_updates
 from .laddersettings import (
@@ -301,7 +301,11 @@ class BotService:
                     )
             try:
                 client, broker = self._builder(want_live)
-                feed = PriceFeed(client, self.config.symbol, clock=self._clock)
+                if self.config.feed_transport == "websocket":
+                    feed = SocketPriceFeed(self.config.symbol, clock=self._clock)
+                    feed.start()
+                else:
+                    feed = PriceFeed(client, self.config.symbol, clock=self._clock)
                 orchestrator = Orchestrator(
                     self.config,
                     client=client,
