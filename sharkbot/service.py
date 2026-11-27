@@ -29,6 +29,11 @@ from .laddersettings import (
     ladder_settings_view,
     validate_ladder_updates,
 )
+from .roundsettings import (
+    apply_to_config as apply_round_to_config,
+    round_settings_view,
+    validate_round_updates,
+)
 from .symbolsettings import (
     apply_to_config as apply_symbol_to_config,
     symbol_settings_view,
@@ -210,6 +215,15 @@ class BotService:
             except (ValueError, TypeError) as exc:
                 LOGGER.warning("saved symbol is unusable (%s) — keeping env default", exc)
 
+        if state.round_params:
+            try:
+                apply_round_to_config(
+                    self.config, validate_round_updates(state.round_params)
+                )
+                restored["round_settings"] = round_settings_view(self.config)
+            except (ValueError, TypeError) as exc:
+                LOGGER.warning("saved auto-round settings are unusable (%s) — keeping env defaults", exc)
+
         if state.engine_params:
             try:
                 self.config.engine = apply_tunables(
@@ -274,6 +288,16 @@ class BotService:
                 except (ValueError, TypeError):
                     LOGGER.warning(
                         "saved symbol is unusable — keeping env default"
+                    )
+            saved_round = StateStore(self.config.state_file).load().round_params
+            if saved_round:
+                try:
+                    apply_round_to_config(
+                        self.config, validate_round_updates(saved_round)
+                    )
+                except (ValueError, TypeError):
+                    LOGGER.warning(
+                        "saved auto-round settings are unusable — keeping env defaults"
                     )
             try:
                 client, broker = self._builder(want_live)
@@ -523,6 +547,59 @@ class BotService:
             "ladder_settings": values,
         }
 
+    def update_round_settings(self, updates: object) -> dict[str, Any]:
+        """Validate, apply to config/live rounds and persist auto-round settings.
+
+        The running guard is updated in place, so switching auto rounds on (or
+        changing a limit) takes effect from the next price tick — no restart.
+        """
+        try:
+            values = validate_round_updates(updates)
+        except (ValueError, TypeError) as exc:
+            return {"ok": False, "message": str(exc)}
+
+        apply_round_to_config(self.config, values)
+
+        orchestrator = self._orchestrator
+        if self.running and orchestrator is not None:
+            rounds = getattr(getattr(orchestrator, "guards", None), "rounds", None)
+            if rounds is not None:
+                was_enabled = rounds.enabled
+                was_start_at = rounds.start_at
+                rounds.enabled = values["enabled"]
+                rounds.mode = values["mode"]
+                rounds.seconds = values["seconds"]
+                rounds.profit = values["profit"]
+                rounds.pause_seconds = values["pause_seconds"]
+                rounds.start_at = values.get("start_at") or ""
+                if not values["enabled"]:
+                    # switching it off must leave the loop trading normally, not
+                    # stuck inside a rest that no longer has an owner
+                    rounds.started_at = None
+                    rounds.resting_until = None
+                elif not was_enabled or rounds.start_at != was_start_at:
+                    # re-armed, or the start time was edited: the schedule must
+                    # be able to gate again on a fresh line
+                    rounds.rearm_schedule()
+
+        store = StateStore(self.config.state_file)
+        state = store.load()
+        state.round_params = values
+        try:
+            store.save(state)
+        except OSError as exc:
+            return {"ok": False, "message": f"could not save the auto-round settings: {exc}"}
+        LOGGER.info("auto-round settings updated: %s", values)
+        return {
+            "ok": True,
+            "message": (
+                "applied — auto rounds use them from the next tick"
+                if self.running
+                else "saved — auto rounds use them from the next start"
+            ),
+            "round_settings": values,
+        }
+
     def update_symbol_settings(
         self, updates: object, *, from_import: bool = False
     ) -> dict[str, Any]:
@@ -726,6 +803,7 @@ class BotService:
                 "params": snap["params"],
                 "order_settings": snap["order_settings"],
                 "ladder_settings": snap["ladder_settings"],
+                "round_settings": snap["round_settings"],
                 "symbol_settings": snap["symbol_settings"],
             },
         }
@@ -752,6 +830,7 @@ class BotService:
             ("params", self.update_params),
             ("order_settings", self.update_order_settings),
             ("ladder_settings", self.update_ladder_settings),
+            ("round_settings", self.update_round_settings),
             ("symbol_settings", self.update_symbol_settings),
         ):
             if key not in source:
@@ -891,6 +970,7 @@ class BotService:
             },
             "order_settings": order_settings_view(self.config),
             "ladder_settings": ladder_settings_view(self.config),
+            "round_settings": round_settings_view(self.config),
             "symbol_settings": symbol_settings_view(self.config),
             "service": {
                 "started_at": self.started_at,

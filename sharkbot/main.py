@@ -270,7 +270,15 @@ def cmd_run(config: BotConfig, cycles: int | None = None) -> int:
 
 
 def _build_guards(config: BotConfig):
-    from .guards import AdverseStop, GuardSet, OutageTracker, TargetLadder, TradingWindow, FeedWatchdog
+    from .guards import (
+        AdverseStop,
+        AutoRounds,
+        FeedWatchdog,
+        GuardSet,
+        OutageTracker,
+        TargetLadder,
+        TradingWindow,
+    )
 
     window = TradingWindow()
     if config.trading_window:
@@ -287,6 +295,14 @@ def _build_guards(config: BotConfig):
             seed_ticks=config.ladder_seed_ticks,
         ),
         window=window,
+        rounds=AutoRounds(
+            enabled=config.rounds_enabled,
+            mode=config.round_limit_mode,
+            seconds=config.round_seconds,
+            profit=config.round_profit_inr,
+            pause_seconds=config.round_pause_seconds,
+            start_at=config.round_start_at,
+        ),
     )
 
 

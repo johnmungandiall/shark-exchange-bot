@@ -27,6 +27,7 @@ class BotState:
     engine_params: dict[str, Any] | None = None
     order_params: dict[str, Any] | None = None
     ladder_params: dict[str, Any] | None = None
+    round_params: dict[str, Any] | None = None
     symbol_params: dict[str, Any] | None = None
     ladders_rung: float | None = None
     believed_open_side: str | None = None
@@ -42,6 +43,7 @@ class BotState:
             "engine_params": self.engine_params,
             "order_params": self.order_params,
             "ladder_params": self.ladder_params,
+            "round_params": self.round_params,
             "symbol_params": self.symbol_params,
             "ladder_rung": self.ladders_rung,
             "believed_open_side": self.believed_open_side,
@@ -68,6 +70,7 @@ class BotState:
             engine_params=_opt_dict(payload.get("engine_params")),
             order_params=_opt_dict(payload.get("order_params")),
             ladder_params=_opt_dict(payload.get("ladder_params")),
+            round_params=_opt_dict(payload.get("round_params")),
             symbol_params=_opt_dict(payload.get("symbol_params")),
             ladders_rung=_opt_float(payload.get("ladder_rung")),
             believed_open_side=payload.get("believed_open_side"),

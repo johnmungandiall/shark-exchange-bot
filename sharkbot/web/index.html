@@ -677,6 +677,21 @@
       </div>
       <p class="note" id="ladderNote">Booked profit counts toward the next rung.</p>
     </section>
+
+    <section>
+      <h2>Auto rounds</h2>
+      <div class="grid">
+        <span class="k">State</span><span class="v" id="roundState">off</span>
+        <span class="k">Round</span><span class="v mono" id="roundIndex">—</span>
+        <span class="k">Time left</span><span class="v mono" id="roundTimeLeft">—</span>
+        <span class="k">This round</span><span class="v mono" id="roundPnl">—</span>
+        <span class="k">Limits</span><span class="v mono" id="roundTarget">—</span>
+      </div>
+      <p class="note" id="roundNote">
+        One round trades for the time or profit you set, then squares off, rests
+        and starts again.
+      </p>
+    </section>
   </div>
 
   <section style="order:7">
@@ -766,6 +781,20 @@
         far above the account.
       </p>
     </div>
+
+    <div class="sgroup">
+      <h3>Auto rounds — periodic start / stop</h3>
+      <div id="roundFields" class="fgrid"></div>
+      <p class="note" id="roundHelp">
+        One round = one trading stretch. It ends when the time limit, the profit
+        target, or (mode “whichever comes first”) either one is reached.
+        Every position is then squared off, the bot rests for the pause, and the
+        next round starts with a fresh Base Line.
+      </p>
+      <div style="margin-top:8px">
+        <button type="button" class="primary" id="btnApplyRounds">Apply auto rounds</button>
+      </div>
+    </div>
   </div>
 
   <div class="settings-foot">
@@ -812,6 +841,18 @@ function cls(value) {
   const n = Number(value);
   return n > 0 ? "pos" : n < 0 ? "neg" : "flat";
 }
+function fmtCountdown(seconds) {
+  if (seconds === null || seconds === undefined) return "—";
+  let s = Math.max(0, Math.floor(Number(seconds)));
+  const h = Math.floor(s / 3600);
+  s -= h * 3600;
+  const m = Math.floor(s / 60);
+  s -= m * 60;
+  const mm = String(m).padStart(h ? 2 : 1, "0");
+  const ss = String(s).padStart(2, "0");
+  return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
 function fmtUptime(seconds) {
   if (seconds === null || seconds === undefined) return "—";
   const s = Math.floor(Number(seconds));
@@ -932,6 +973,8 @@ function render(data) {
   renderOrderSettings(data);
   renderRibbon(data);
   renderLadderSettings(data);
+  renderRoundSettings(data);
+  renderRoundsCard(bot ? bot.rounds : null, data.round_settings || {});
   renderSymbolSettings(data);
   renderOrders(data);
 
@@ -1898,6 +1941,214 @@ function collectLadder() {
   }
   return { body };
 }
+
+/* -------------------------------------------------------- auto rounds */
+/* One round trades for a set time, a set profit, or whichever comes first;
+   then every position is squared off, the bot rests, and the next round
+   starts with a fresh Base Line.  Times are entered in MINUTES because that
+   is what an operator actually measures a round in. */
+const ROUND_SPECS = [
+  { name: "enabled", label: "Auto rounds", kind: "select",
+    options: [["true", "ON"], ["false", "OFF"]],
+    help: "ON = repeat: trade a round, stop, rest, start again." },
+  { name: "mode", label: "Round ends on", kind: "select",
+    options: [["either", "Time or profit (first one)"], ["time", "Time only"], ["profit", "Profit only"]],
+    help: "Which limit ends a round." },
+  { name: "seconds", label: "Round time", unit: "minutes", kind: "number",
+    min: 0, max: 10080, step: 1,
+    help: "How long one round may trade. 0 = no time limit." },
+  { name: "profit", label: "Round profit", unit: "INR", kind: "number",
+    min: 0, max: 1e9, step: 1,
+    help: "Profit this round must earn to end it. 0 = no profit limit." },
+  { name: "pause_seconds", label: "Rest between rounds", unit: "minutes", kind: "number",
+    min: 0, max: 10080, step: 1,
+    help: "Time to stay flat before the next round starts." },
+  { name: "start_at", label: "First start at", unit: "HH:MM", kind: "time",
+    help: "The very first round waits until this clock time. Empty = start now. " +
+          "A time already passed today starts immediately; later rounds are " +
+          "chained by the rest above, not by this time." },
+];
+let roundsBuilt = false;
+const dirtyRounds = new Set();
+
+/* The main-page card.  It is drawn from the LIVE bot state when the bot is
+   running, and from the saved settings when it is stopped — so the operator
+   can always see what a round is set to do, before pressing Start. */
+function renderRoundsCard(live, saved) {
+  const rounds = live || {};
+  const settings = saved || {};
+  const enabled = live ? !!rounds.enabled : !!settings.enabled;
+  const mode = String((live ? rounds.mode : settings.mode) || "either").toLowerCase();
+  const seconds = Number(live ? rounds.seconds : settings.seconds) || 0;
+  const profit = Number(live ? rounds.profit : settings.profit) || 0;
+  const pause = Number(live ? rounds.pause_seconds : settings.pause_seconds) || 0;
+  const startAt = String((live ? rounds.start_at : settings.start_at) || "");
+
+  let state = "off";
+  if (enabled) {
+    if (!live) {
+      state = startAt
+        ? "saved — first round waits for " + startAt.slice(0, 5)
+        : "saved — starts with the bot";
+    } else if (rounds.scheduled) {
+      state = "waiting for " + startAt.slice(0, 5) + " (" + fmtCountdown(rounds.start_in_s) + ")";
+    } else if (rounds.resting) state = "resting " + fmtCountdown(rounds.rest_left_s);
+    else if (rounds.trading) state = "trading";
+    else state = "starting…";
+  }
+  setText("roundState", state);
+  setText("roundIndex", live && enabled && rounds.index ? "#" + rounds.index : "—");
+  setText(
+    "roundTimeLeft",
+    !enabled || mode === "profit" || seconds <= 0
+      ? "no time limit"
+      : live && rounds.time_left_s !== null && rounds.time_left_s !== undefined
+        ? fmtCountdown(rounds.time_left_s)
+        : fmtCountdown(seconds) + " per round"
+  );
+  const thisRound = live ? rounds.round_pnl : null;
+  setText(
+    "roundPnl",
+    thisRound === null || thisRound === undefined
+      ? (enabled ? "—" : "—")
+      : fmtMoney(thisRound, true) + " this round",
+    thisRound === null || thisRound === undefined ? "flat" : cls(thisRound)
+  );
+
+  const limits = [];
+  if (seconds > 0 && mode !== "profit") limits.push(fmtCountdown(seconds));
+  if (profit > 0 && mode !== "time") limits.push(fmtMoney(profit, false) + " profit");
+  setText("roundTarget", enabled ? (limits.join(" or ") || "—") : "—");
+
+  if (!enabled) {
+    setText(
+      "roundNote",
+      "Auto rounds are off — the bot trades continuously once started."
+    );
+    return;
+  }
+  const pauseText = pause > 0
+    ? `The bot rests ${fmtCountdown(pause)} between rounds.`
+    : "The next round starts immediately.";
+  if (live && rounds.scheduled) {
+    setText(
+      "roundNote",
+      `Waiting for the first round to start at ${startAt.slice(0, 5)}. ` +
+      "Nothing trades until then; the schedule applies to the first round only."
+    );
+  } else if (live && rounds.last_reason) {
+    setText("roundNote", `Last round ended: ${rounds.last_reason}. ${pauseText}`);
+  } else {
+    setText(
+      "roundNote",
+      (startAt ? `The first round starts at ${startAt.slice(0, 5)}. ` : "") +
+      "A round ends on the limit above, squares off every position, then repeats. " +
+      pauseText
+    );
+  }
+}
+
+function renderRoundSettings(data) {
+  const values = data.round_settings || {};
+  const box = $("roundFields");
+  if (!box) return;
+  if (!roundsBuilt && ROUND_SPECS.length) {
+    box.innerHTML = ROUND_SPECS.map((spec) => {
+      let control;
+      if (spec.kind === "select") {
+        control = `<select id="rd_${spec.name}">` +
+          spec.options.map(([value, text]) =>
+            `<option value="${escapeHtml(value)}">${escapeHtml(text)}</option>`
+          ).join("") + `</select>`;
+      } else if (spec.kind === "time") {
+        control = `<input type="time" id="rd_${spec.name}" autocomplete="off">`;
+      } else {
+        control = `<input type="number" id="rd_${spec.name}" ` +
+          `step="${spec.step}" min="${spec.min}" max="${spec.max}" ` +
+          `inputmode="decimal" autocomplete="off">`;
+      }
+      return `<label class="pfield">` +
+        `<span class="plabel">${escapeHtml(spec.label)} ` +
+          `<em>${escapeHtml(spec.unit ? "(" + spec.unit + ")" : "")}</em></span>` +
+        control +
+        `<span class="phelp">${escapeHtml(spec.help)}</span>` +
+        `</label>`;
+    }).join("");
+    box.querySelectorAll("select, input").forEach((el) => {
+      el.addEventListener(el.tagName === "SELECT" ? "change" : "input", () =>
+        dirtyRounds.add(el.id.replace(/^rd_/, ""))
+      );
+    });
+    roundsBuilt = true;
+  }
+  ROUND_SPECS.forEach((spec) => {
+    const el = $("rd_" + spec.name);
+    if (!el) return;
+    if (document.activeElement === el || dirtyRounds.has(spec.name)) return;
+    const value = values[spec.name];
+    if (spec.kind === "select") {
+      el.value = String(value === undefined || value === null ? "" : value).toLowerCase();
+    } else if (spec.kind === "time") {
+      // "HH:MM:SS" stored, "HH:MM" shown by the browser's time input
+      el.value = String(value || "").slice(0, 5);
+    } else if (spec.name === "seconds" || spec.name === "pause_seconds") {
+      // stored in seconds, shown in minutes
+      const secs = Number(value);
+      el.value = Number.isFinite(secs) ? Math.round((secs / 60) * 100) / 100 : 0;
+    } else {
+      el.value = (value === null || value === undefined) ? 0 : value;
+    }
+  });
+}
+
+function collectRounds() {
+  const body = {};
+  for (const spec of ROUND_SPECS) {
+    const el = $("rd_" + spec.name);
+    if (!el) return { error: spec.label };
+    if (spec.kind === "select") { body[spec.name] = el.value; continue; }
+    if (spec.kind === "time") { body[spec.name] = el.value.trim(); continue; }
+    const raw = el.value.trim();
+    const minutes = raw === "" ? 0 : Number(raw);
+    if (!Number.isFinite(minutes) || minutes < 0) return { error: spec.label };
+    body[spec.name] = spec.name === "profit" ? minutes : Math.round(minutes * 60);
+  }
+  return { body };
+}
+
+function applyRounds() {
+  if (busy) return;
+  const collected = collectRounds();
+  if (collected.error) {
+    showSettingsStatus("err", "Please fill in " + collected.error + ".");
+    return;
+  }
+  const body = collected.body;
+  const summary = body.enabled === "true"
+    ? (body.start_at
+        ? "Auto rounds ON — the first round starts at " + body.start_at + ". "
+        : "Auto rounds ON — the first round starts immediately. ") +
+      "A round ends after " +
+      [
+        body.mode !== "profit" && body.seconds > 0
+          ? fmtCountdown(body.seconds) + " of trading"
+          : null,
+        body.mode !== "time" && body.profit > 0
+          ? fmtMoney(body.profit, false) + " of profit"
+          : null,
+      ].filter(Boolean).join(" or ") +
+      "; then every position is squared off and the bot rests " +
+      fmtCountdown(body.pause_seconds) + " before the next round."
+    : "Auto rounds OFF — the bot trades continuously.";
+  showSettingsStatus("", "Applying auto rounds…");
+  act("round-settings", body, () => {
+    dirtyRounds.clear();
+    showSettingsStatus("ok", summary);
+  });
+}
+
+const roundBtn = $("btnApplyRounds");
+if (roundBtn) roundBtn.addEventListener("click", applyRounds);
 
 /* ------------------------------------------------------- symbol settings */
 /* The pair is chosen by SELECTING from the contract list — nothing is typed.

@@ -488,6 +488,95 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(service.update_ladder_settings({"step": 200.0})["ok"])
         self.assertEqual(service.config.ladder_step, 200.0)
 
+    def test_update_round_settings_applies_and_persists(self):
+        service = make_service(self.tmp)
+        result = service.update_round_settings(
+            {
+                "enabled": True,
+                "mode": "either",
+                "seconds": 1800.0,
+                "profit": 250.0,
+                "pause_seconds": 120.0,
+            }
+        )
+        self.assertTrue(result["ok"], result.get("message"))
+        self.assertTrue(service.config.rounds_enabled)
+        self.assertEqual(service.config.round_limit_mode, "either")
+        self.assertEqual(service.config.round_seconds, 1800.0)
+        self.assertEqual(service.config.round_profit_inr, 250.0)
+        self.assertEqual(service.config.round_pause_seconds, 120.0)
+        self.assertEqual(service.snapshot()["round_settings"]["seconds"], 1800.0)
+        from sharkbot.state import StateStore
+
+        saved = StateStore(service.config.state_file).load().round_params
+        self.assertIsNotNone(saved)
+        self.assertEqual(saved["profit"], 250.0)
+
+    def test_update_round_settings_saves_the_first_start_time(self):
+        service = make_service(self.tmp)
+        result = service.update_round_settings(
+            {
+                "enabled": True,
+                "mode": "time",
+                "seconds": 1800.0,
+                "profit": 0.0,
+                "pause_seconds": 60.0,
+                "start_at": "09:15",
+            }
+        )
+        self.assertTrue(result["ok"], result.get("message"))
+        self.assertEqual(result["round_settings"]["start_at"], "09:15:00")
+        self.assertEqual(service.config.round_start_at, "09:15:00")
+        # and a full round-trip through the state file
+        self.assertTrue(make_service(self.tmp).snapshot()["round_settings"]["start_at"])
+
+    def test_update_round_settings_rejects_a_bad_start_time(self):
+        service = make_service(self.tmp)
+        good = {"enabled": True, "mode": "time", "seconds": 600.0,
+                "profit": 0.0, "pause_seconds": 0.0, "start_at": "09:15"}
+        for bad in ("25:00", "09:70", "0915", "soon"):
+            self.assertFalse(
+                service.update_round_settings({**good, "start_at": bad})["ok"], bad
+            )
+        # blank means "start immediately", which is always allowed
+        self.assertTrue(
+            service.update_round_settings({**good, "start_at": ""})["ok"]
+        )
+        self.assertEqual(service.config.round_start_at, "")
+
+    def test_update_round_settings_rejects_bad_values(self):
+        service = make_service(self.tmp)
+        good = {"enabled": True, "mode": "either", "seconds": 600.0,
+                "profit": 100.0, "pause_seconds": 0.0}
+        self.assertFalse(service.update_round_settings({**good, "mode": "x"})["ok"])
+        self.assertFalse(service.update_round_settings({**good, "seconds": -1})["ok"])
+        self.assertFalse(service.update_round_settings({**good, "profit": -1})["ok"])
+        self.assertFalse(service.update_round_settings({**good, "pause_seconds": -1})["ok"])
+        self.assertFalse(service.update_round_settings({"enabled": True})["ok"])
+        self.assertFalse(
+            service.update_round_settings(
+                {"enabled": True, "mode": "either", "seconds": 0,
+                 "profit": 0, "pause_seconds": 0}
+            )["ok"]
+        )
+        self.assertFalse(service.config.rounds_enabled)
+
+    def test_a_saved_round_setting_survives_a_restart(self):
+        service1 = make_service(self.tmp)
+        self.assertTrue(
+            service1.update_round_settings(
+                {"enabled": True, "mode": "profit", "seconds": 0.0,
+                 "profit": 75.0, "pause_seconds": 60.0}
+            )["ok"]
+        )
+        # a brand-new service on the same state file (a dashboard restart)
+        service2 = make_service(self.tmp)
+        view = service2.snapshot()["round_settings"]
+        self.assertTrue(view["enabled"])
+        self.assertEqual(view["mode"], "profit")
+        self.assertEqual(view["profit"], 75.0)
+        self.assertEqual(view["pause_seconds"], 60.0)
+
     def test_update_symbol_settings_applies_and_persists(self):
         service = make_service(self.tmp)
         result = service.update_symbol_settings({"symbol": "btcinr"})
@@ -716,6 +805,22 @@ class UiServerTests(unittest.TestCase):
         self.assertTrue(payload["ok"], payload.get("message"))
         self.assertEqual(payload["ladder_settings"]["step"], 250.0)
         self.assertEqual(self.service.config.ladder_step, 250.0)
+
+    def test_round_settings_endpoint_requires_the_header(self):
+        body = {"enabled": True, "mode": "either", "seconds": 600.0,
+                "profit": 100.0, "pause_seconds": 0.0}
+        status, payload = self._post("/api/round-settings", body, header=False)
+        self.assertEqual(status, 403)
+        self.assertFalse(payload["ok"])
+
+    def test_round_settings_endpoint_updates(self):
+        body = {"enabled": True, "mode": "time", "seconds": 900.0,
+                "profit": 0.0, "pause_seconds": 60.0}
+        status, payload = self._post("/api/round-settings", body, header=True)
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"], payload.get("message"))
+        self.assertEqual(payload["round_settings"]["seconds"], 900.0)
+        self.assertEqual(self.service.config.round_seconds, 900.0)
 
     def test_order_settings_endpoint_updates(self):
         body = {"leverage": 30, "margin_mode": "ISOLATED",

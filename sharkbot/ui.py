@@ -131,6 +131,13 @@ class UiServer:
                 else body
             )
             return self.service.update_ladder_settings(values)
+        if name == "round-settings":
+            values = (
+                body.get("round_settings")
+                if isinstance(body.get("round_settings"), dict)
+                else body
+            )
+            return self.service.update_round_settings(values)
         if name == "symbol-settings":
             if "symbol_settings" in body and not isinstance(
                 body["symbol_settings"], dict

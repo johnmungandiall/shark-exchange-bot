@@ -109,6 +109,9 @@ class Orchestrator:
         self._started_at = self.clock()
         self._last_save = 0.0
         self._pending_restart = False
+        # whole minutes already reported while waiting for a scheduled start,
+        # so the log says it once a minute instead of on every tick
+        self._schedule_logged: int | None = None
         self._halted_reason: str | None = None
         self._mark_price: float | None = None
 
@@ -335,6 +338,14 @@ class Orchestrator:
         if self.guards.outage.observe_tick(now):
             self._reconcile()
 
+        # Auto rounds: one trading stretch, then square off, rest, repeat.
+        # Checked BEFORE the strategy so a finished round can never open a new
+        # position on the same tick it is being closed.
+        round_action = self._round_step(price, now)
+        if round_action is not None:
+            self._save()
+            return CycleResult(tick=tick, decision=Decision.NONE, action=round_action)
+
         if self.guards.feed.observe(price, now):
             LOGGER.error("price-frozen watchdog fired — squaring off")
             self._close_position("price-frozen watchdog")
@@ -557,6 +568,96 @@ class Orchestrator:
         )
         return start.timestamp()
 
+    # -------------------------------------------------------------- rounds
+    def _money_in_hand(self, price: float) -> float | None:
+        """Realised + this open leg's unrealised result, in account money."""
+        position = self.broker.open_position()
+        if position is None:
+            return self.realised_pnl
+        unrealised = self._position_pnl(position, price)
+        if unrealised is None:
+            return None
+        return self.realised_pnl + unrealised
+
+    def _round_step(self, price: float, now: float) -> str | None:
+        """One step of the periodic start/stop.  ``None`` = keep trading.
+
+        The cycle is: trade a round -> the round's time or profit limit is hit
+        -> square off every position -> rest -> start the next round with a
+        fresh Base Line.  The profit limit is measured from the money in hand
+        at the round's own start, so an earlier round's loss can never make the
+        next round's target unreachable, and a banked profit can never be
+        counted twice.
+        """
+        rounds = self.guards.rounds
+        if not rounds.enabled:
+            return None
+
+        # Scheduled first start: nothing trades until the chosen clock time.
+        if rounds.waiting_to_start(now):
+            if self.engine.baseline is not None or self.engine.side is not Side.NONE:
+                self.engine.reset()
+            remaining = int(rounds.start_wait_remaining(now))
+            minutes_left = max(0, remaining // 60)
+            if self._schedule_logged != minutes_left:
+                self._schedule_logged = minutes_left
+                LOGGER.info(
+                    "auto rounds: waiting for the scheduled start at %s (%d min to go)",
+                    rounds.start_at,
+                    minutes_left,
+                )
+            return "round-scheduled-wait"
+
+        if rounds.in_rest(now):
+            # the line must not survive the rest: the next round starts clean
+            if self.engine.baseline is not None or self.engine.side is not Side.NONE:
+                self.engine.reset()
+            return "round-rest"
+
+        total = self._money_in_hand(price)
+        if rounds.started_at is None:
+            self.engine.reset()
+            rounds.begin(now, total)
+            LOGGER.info(
+                "auto round %d started (time limit %s, profit target %s)",
+                rounds.index,
+                f"{rounds.seconds:.0f}s" if rounds.time_limit_on else "off",
+                f"{rounds.profit:.2f}" if rounds.profit_limit_on else "off",
+            )
+            return "round-start"
+
+        reason = rounds.limit_reason(now, total)
+        if reason is None:
+            return None
+
+        LOGGER.warning(
+            "auto round %d ended — %s reached; squaring off every position",
+            rounds.index,
+            reason,
+        )
+        outcome = self._close_every_position(f"auto round — {reason}")
+        # The round may only end on a book that is READABLY flat: an unsettled
+        # close must not let the bot walk into a rest with a live leg open and
+        # its line forgotten.  Retry on the next tick instead.
+        if not self._stop_flow_flat():
+            LOGGER.error(
+                "auto round %d: square-off did not settle (%s) — retrying on the "
+                "next tick; the position stays tracked",
+                rounds.index,
+                outcome,
+            )
+            return "round-close-retry"
+        self.engine.reset()
+        rounds.finish(now, reason)
+        LOGGER.info(
+            "auto round %d closed (%s); pause %s, then round %d starts fresh",
+            rounds.index,
+            outcome,
+            f"{rounds.pause_seconds:.0f}s" if rounds.pause_seconds > 0 else "none",
+            rounds.index + 1,
+        )
+        return f"round-stop ({reason})"
+
     # -------------------------------------------------------------- guards
     def _adverse_stop_triggered(self, price: float) -> bool:
         guard = self.guards.adverse
@@ -701,8 +802,32 @@ class Orchestrator:
                 position.symbol,
             )
 
-    def describe(self) -> dict[str, Any]:
+    def _rounds_view(self, *, now: float, total: float | None) -> dict[str, Any]:
+        """The auto-round state for the dashboard (no side effects)."""
+        rounds = self.guards.rounds
+        gained = rounds.round_pnl(total)
+        waiting = rounds.waiting_to_start(now)
         return {
+            "enabled": rounds.enabled,
+            "mode": rounds.mode,
+            "seconds": rounds.seconds,
+            "profit": rounds.profit,
+            "pause_seconds": rounds.pause_seconds,
+            "start_at": rounds.start_at,
+            "scheduled": waiting,
+            "start_in_s": round(rounds.start_wait_remaining(now), 1) if waiting else None,
+            "index": rounds.index,
+            "trading": rounds.started_at is not None,
+            "time_left_s": (
+                None if rounds.time_left(now) is None else round(rounds.time_left(now) or 0.0, 1)
+            ),
+            "round_pnl": None if gained is None else round(gained, 2),
+            "resting": rounds.in_rest(now),
+            "rest_left_s": round(rounds.rest_remaining(now), 1),
+            "last_reason": rounds.last_reason,
+        }
+
+    def describe(self) -> dict[str, Any]:        return {
             "mode": "LIVE" if self.live else "PAPER",
             "symbol": self.config.symbol,
             "leverage": self.config.leverage,
@@ -931,6 +1056,7 @@ class Orchestrator:
                 "step": self.guards.ladder.step,
                 "pending_restart": self._pending_restart,
             },
+            "rounds": self._rounds_view(now=self.clock(), total=total),
             "guards": {
                 "price_frozen": self.guards.feed.fired,
                 "outage": self.guards.outage.in_outage,

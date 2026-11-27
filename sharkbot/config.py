@@ -116,6 +116,18 @@ class BotConfig:
     ladder_max_gap: float = 400.0
     ladder_seed_ticks: int = 3
 
+    # --- auto rounds (periodic start / stop) --------------------------
+    # One round = one trading stretch.  It ends when the time limit or the
+    # profit target is reached (mode "either" = whichever comes first), the
+    # book is squared off, the bot rests, and the next round starts with a
+    # fresh Base Line.
+    rounds_enabled: bool = False
+    round_limit_mode: str = "either"  # "either" | "time" | "profit"
+    round_seconds: float = 0.0
+    round_profit_inr: float = 0.0
+    round_pause_seconds: float = 0.0
+    round_start_at: str = ""  # "HH:MM" the FIRST round waits for; "" = now
+
     # --- operating mode ----------------------------------------------
     live: bool = False
     trading_window: tuple[str, str] | None = None  # e.g. ("09:15:00", "15:30:00")
@@ -147,6 +159,23 @@ class BotConfig:
             raise ConfigError("feed gap / give-up windows must be > 0")
         if self.ladder_enabled and self.ladder_step <= 0:
             raise ConfigError("LADDER_STEP must be > 0 when the ladder is enabled")
+        mode = str(self.round_limit_mode).lower()
+        if mode not in {"either", "time", "profit"}:
+            raise ConfigError(
+                f"AUTO_ROUNDS_MODE must be either/time/profit, got {self.round_limit_mode!r}"
+            )
+        if self.rounds_enabled:
+            if mode == "time" and self.round_seconds <= 0:
+                raise ConfigError("AUTO_ROUNDS_SECONDS must be > 0 for a time-limited round")
+            if mode == "profit" and self.round_profit_inr <= 0:
+                raise ConfigError(
+                    "AUTO_ROUNDS_PROFIT_INR must be > 0 for a profit-limited round"
+                )
+            if mode == "either" and self.round_seconds <= 0 and self.round_profit_inr <= 0:
+                raise ConfigError(
+                    "set AUTO_ROUNDS_SECONDS and/or AUTO_ROUNDS_PROFIT_INR when auto "
+                    "rounds are on"
+                )
         self.engine.validate()
         if self.trading_window is not None:
             start, end = self.trading_window
@@ -249,6 +278,12 @@ def load_config(env_file: Path | None = None, live_override: bool | None = None)
         ),
         ladder_max_gap=_as_float(env, "INDEX_CROSS_TARGET_LADDER_MAX_GAP", 400.0),
         ladder_seed_ticks=_as_int(env, "INDEX_CROSS_TARGET_LADDER_SEED_TICKS", 3),
+        rounds_enabled=_as_bool(env, "AUTO_ROUNDS_ENABLED", False),
+        round_limit_mode=(env.get("AUTO_ROUNDS_MODE") or "either").strip().lower(),
+        round_seconds=_as_float(env, "AUTO_ROUNDS_SECONDS", 0.0),
+        round_profit_inr=_as_float(env, "AUTO_ROUNDS_PROFIT_INR", 0.0),
+        round_pause_seconds=_as_float(env, "AUTO_ROUNDS_PAUSE_SECONDS", 0.0),
+        round_start_at=(env.get("AUTO_ROUNDS_START_AT") or "").strip(),
         live=bool(live_override) if live_override is not None else _as_bool(env, "LIVE", False),
         trading_window=_parse_window(env.get("TRADING_WINDOW")),
     )
