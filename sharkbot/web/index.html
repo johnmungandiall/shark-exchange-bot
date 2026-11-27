@@ -708,7 +708,7 @@
     </div>
     <div class="btn-group" style="margin-top:12px">
       <button type="button" id="btnResetPnl"
-              title="Paper mode only — zeroes the realised P&L, trade count and ladder rung">
+              title="Zeroes the realised P&L, trade count and ladder rung (PAPER and LIVE)">
         Reset P&L
       </button>
     </div>
@@ -1049,7 +1049,7 @@ function render(data) {
   $("btnApplySettings").disabled = busy;
   $("btnExport").disabled = busy;
   $("btnImport").disabled = busy;
-  $("btnResetPnl").disabled = live || busy;
+  $("btnResetPnl").disabled = busy;
   $("btnOpenSettings").disabled = busy;
   renderParams(data);
   renderApiSettings(data);

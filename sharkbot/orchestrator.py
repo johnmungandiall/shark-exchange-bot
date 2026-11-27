@@ -99,6 +99,10 @@ class Orchestrator:
         self.live = config.live if live is None else live
         self.realised_pnl = 0.0
         self.trades = 0
+        # When a session starts fresh, reconciliations are measured against THIS
+        # session's own baseline so an earlier session's history never leaks into
+        # the current tally.  None = no fresh-session baseline (absolute adopt).
+        self._session_baseline: tuple[float, int] | None = None
         # how many entry orders were actually sent and accepted — "trades"
         # below counts CLOSED round trips, so it stays 0 while a position is
         # open even though an order was placed
@@ -127,6 +131,9 @@ class Orchestrator:
         self.last_price_at: float | None = None
         self._cached_position: dict[str, Any] | None = None
         self._cached_position_obj: Position | None = None
+        # A start requested a fresh P&L session: the tally begins at 0 and the
+        # exchange history is not adopted at bootstrap (set by service.start()).
+        self._fresh_start = False
 
         # The price grid, learned from the contract: a band narrower than one
         # step can never trigger, and that must be reported, never silent.
@@ -150,13 +157,26 @@ class Orchestrator:
                 self.state.engine.baseline,
                 self.state.engine.side,
             )
-        self.realised_pnl = self.state.realised_pnl
-        if self.state.ladders_rung is not None:
-            self.guards.ladder.rung = self.state.ladders_rung
-        self._apply_daily_reset()
-        # the saved counter can be stale or zero (a restart, a day boundary, a
-        # trade the Stop sweep closed) — the exchange's settled history wins
-        self._reconcile_realised()
+        if self._fresh_start:
+            # Every start begins with a fresh total P&L at zero — LIVE and PAPER
+            # alike.  The exchange's closed-position history is not adopted into
+            # the session tally; each close books its own settled result.
+            self._fresh_start = False
+            self.realised_pnl = 0.0
+            self.trades = 0
+            self.state.realised_pnl = 0.0
+            # anchor the session against the exchange's own settled history, so
+            # reconciliations report only what THIS session changed
+            self._session_baseline = self._capture_session_baseline()
+            LOGGER.info("fresh P&L start — total begins at 0")
+        else:
+            self.realised_pnl = self.state.realised_pnl
+            if self.state.ladders_rung is not None:
+                self.guards.ladder.rung = self.state.ladders_rung
+            self._apply_daily_reset()
+            # the saved counter can be stale or zero (a restart, a day boundary,
+            # a trade the Stop sweep closed) — the exchange's settled history wins
+            self._reconcile_realised()
 
         position = self.broker.open_position()
         believed_open = self.engine.side is not Side.NONE
@@ -251,6 +271,9 @@ class Orchestrator:
             LOGGER.info("new trading day (%s) — resetting the realised PnL", today)
             self.realised_pnl = 0.0
             self.guards.ladder.rung = None
+            # the day window changed, so the session baseline must re-anchor to
+            # today's settled totals or yesterday's session would leak in
+            self._session_baseline = self._capture_session_baseline()
         self.state.day = today
 
     # ------------------------------------------------------------------- run
@@ -547,6 +570,32 @@ class Orchestrator:
             return (mark - position.entry_price) / position.entry_price * notional
         return (position.entry_price - mark) / position.entry_price * notional
 
+    def _capture_session_baseline(self) -> tuple[float, int] | None:
+        """The exchange's settled (total, count) at the moment the session starts.
+
+        LIVE only — PAPER has no exchange history to reconcile against.  The
+        reader also powers ``_reconcile_realised``, so the two always see the
+        same window (today's closed positions).  An unreadable history returns
+        None, meaning the session keeps its own tally without a baseline.
+        """
+        if not self.live:
+            return None
+        reader = getattr(self.broker, "closed_realised_pnl", None)
+        if not callable(reader):
+            return None
+        try:
+            settled = reader(since_ts=self._day_start_epoch())
+        except Exception as exc:  # noqa: BLE001 - reporting must never stop trading
+            LOGGER.warning(
+                "could not read the exchange's settled P&L for the session baseline: %s",
+                exc,
+            )
+            return None
+        if settled is None:
+            return None
+        total, count = settled
+        return (total, count)
+
     def _reconcile_realised(self) -> None:
         """Replace the running tally with the exchange's own settled total.
 
@@ -555,6 +604,10 @@ class Orchestrator:
         Reading the exchange's closed-position history makes the dashboard show
         what the account actually banked.  An unreadable history leaves the
         current figure exactly as it is — unknown is never zero.
+
+        When a fresh session has a baseline, the tally reflects only what THIS
+        session changed: the exchange's total minus the session-start baseline,
+        so an earlier session's P&L never appears in the current session.
         """
         if not self.live:
             return
@@ -569,6 +622,10 @@ class Orchestrator:
         if settled is None:
             return
         total, count = settled
+        if self._session_baseline is not None:
+            base_total, base_count = self._session_baseline
+            total = total - base_total
+            count = max(0, count - base_count)
         if abs(total - self.realised_pnl) > 0.01 or count != self.trades:
             LOGGER.info(
                 "realised P&L taken from the exchange: %s over %d trade(s) "

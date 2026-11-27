@@ -365,6 +365,8 @@ class BotService:
             self.started_at = self._clock()
             self.started_live = want_live
             self.start_count += 1
+            # every start begins a fresh P&L session (zero total) — LIVE and PAPER
+            orchestrator._fresh_start = True
             thread = threading.Thread(
                 target=self._run_loop,
                 args=(orchestrator,),
@@ -452,15 +454,14 @@ class BotService:
         }
 
     def reset_pnl(self) -> dict[str, Any]:
-        """Zero the realised PnL, trade count and ladder rung — PAPER mode only."""
+        """Zero the realised PnL, trade count and ladder rung — both modes."""
         orchestrator = self._orchestrator
         live = (
             orchestrator.live
             if orchestrator is not None
             else (self.started_live or self.config.live)
         )
-        if live:
-            return {"ok": False, "message": "reset is only available in PAPER mode"}
+        mode = "LIVE" if live else "PAPER"
         store = StateStore(self.config.state_file)
         state = store.load()
         state.realised_pnl = 0.0
@@ -475,8 +476,11 @@ class BotService:
             orchestrator.state.realised_pnl = 0.0
             orchestrator.state.ladders_rung = None
             orchestrator.guards.ladder.rung = None
-            orchestrator.log("P&L reset in PAPER mode")
-        LOGGER.info("P&L reset in PAPER mode")
+            # re-anchor the session baseline so the next reconcile does not pull
+            # the pre-reset exchange history back into the session tally
+            orchestrator._session_baseline = orchestrator._capture_session_baseline()
+            orchestrator.log(f"P&L reset in {mode} mode")
+        LOGGER.info("P&L reset in %s mode", mode)
         return {"ok": True, "message": "P&L reset to 0"}
 
     def update_params(self, updates: object) -> dict[str, Any]:
