@@ -126,6 +126,7 @@ class Orchestrator:
         self.last_price: float | None = None
         self.last_price_at: float | None = None
         self._cached_position: dict[str, Any] | None = None
+        self._cached_position_obj: Position | None = None
 
         # The price grid, learned from the contract: a band narrower than one
         # step can never trigger, and that must be reported, never silent.
@@ -272,7 +273,7 @@ class Orchestrator:
                 cycles += 1
                 if max_cycles is not None and cycles >= max_cycles:
                     break
-                self._sleep_interruptible(self.config.poll_interval_s)
+                self._wait_next_feed_tick()
             if self._stop_requested:
                 LOGGER.warning("stop requested — leaving the loop")
                 # The Stop flow: every open position is squared off ON THIS
@@ -513,7 +514,7 @@ class Orchestrator:
                 # poll here stalls the whole loop after every exit, which is
                 # exactly the delay that costs ticks (and money).
                 return reader(
-                    position.position_id, symbol=position.symbol, timeout=2.0
+                    position.position_id, symbol=position.symbol, timeout=0.5
                 )
             LOGGER.warning(
                 "this broker cannot report a settled result — the P&L for %s stays "
@@ -670,7 +671,11 @@ class Orchestrator:
         guard = self.guards.adverse
         if not guard.enabled:
             return False
-        position = self.broker.open_position()
+        # The cached book, not a fresh API read: this runs before every
+        # engine decision, so a blocking HTTP round-trip here (measured
+        # 150-800ms) would push every entry/exit one cycle late.  The
+        # cache is refreshed on enter/close/reconcile.
+        position = self._cached_position_obj
         if position is None:
             return False
         pnl = self._position_pnl(position, price)
@@ -700,7 +705,11 @@ class Orchestrator:
         ladder = self.guards.ladder
         if not ladder.enabled:
             return False
-        position = self.broker.open_position()
+        # Cache, not API: this guard runs before every engine decision, and a
+        # synchronous positions() call (150-800ms) here is exactly what delayed
+        # every entry/exit to the next cycle.  The cached book is refreshed on
+        # enter/close/reconcile.
+        position = self._cached_position_obj
         unrealised = None if position is None else self._position_pnl(position, price)
         total = self.realised_pnl + (unrealised or 0.0)
         ladder.ensure_started(total)
@@ -987,6 +996,26 @@ class Orchestrator:
     def stop_requested(self) -> bool:
         return self._stop_requested
 
+    def _wait_next_feed_tick(self) -> None:
+        """Wait between cycles: a fresh tick (websocket) or the poll interval.
+
+        With the websocket feed, a new price can land several times within one
+        poll interval.  Waiting for that event (instead of sleeping the whole
+        interval) means a breakout or a base-line touch is acted on the moment
+        its tick arrives — never deferred to the next sample.
+        """
+        waiter = getattr(self.feed, "wait_for_new_tick", None)
+        if waiter is None:
+            self._sleep_interruptible(self.config.poll_interval_s)
+            return
+        deadline = time.monotonic() + max(0.05, self.config.poll_interval_s)
+        while not self._stop_requested:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            if waiter(min(remaining, 0.1)):
+                return
+
     def _sleep_interruptible(self, seconds: float) -> None:
         """Sleep between cycles, but wake the moment a stop is requested."""
         deadline = time.monotonic() + max(0.0, seconds)
@@ -998,6 +1027,7 @@ class Orchestrator:
 
     def _cache_position(self, position: Position | None) -> None:
         """Remember the last known position so the UI needs no broker call."""
+        self._cached_position_obj = position
         if position is None:
             self._cached_position = None
             return

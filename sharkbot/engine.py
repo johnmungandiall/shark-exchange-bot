@@ -330,13 +330,16 @@ class IndexCrossEngine:
             return Decision.NONE
 
         if _ge(price, above) and self._allows(Side.CALL):
-            if params.entry_delay_s <= 0 and self._inside_zone(Side.CALL, price, above, below):
+            if params.entry_delay_s <= 0:
+                # Immediate mode: open on the first crossing tick, even when the
+                # move overshoots the entry zone.  The zone gate only applies
+                # when a confirmation delay is configured.
                 return self._open(Side.CALL, price)
             self._arm(Side.CALL, now)
             return Decision.NONE
 
         if _le(price, below) and self._allows(Side.PUT):
-            if params.entry_delay_s <= 0 and self._inside_zone(Side.PUT, price, above, below):
+            if params.entry_delay_s <= 0:
                 return self._open(Side.PUT, price)
             self._arm(Side.PUT, now)
             return Decision.NONE

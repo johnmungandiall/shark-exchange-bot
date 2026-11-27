@@ -720,7 +720,7 @@ class Broker:
 
     # --------------------------------------------------------------- waiters
     def _await_position(
-        self, *, expect_open: bool, timeout: float = 6.0, interval: float = 0.4
+        self, *, expect_open: bool, timeout: float = 6.0, interval: float = 0.2
     ) -> Position | None:
         deadline = self.clock() + timeout
         while True:
@@ -733,7 +733,7 @@ class Broker:
                 return position
             self.sleep(interval)
 
-    def _await_flat(self, timeout: float = 8.0, interval: float = 0.5) -> bool:
+    def _await_flat(self, timeout: float = 8.0, interval: float = 0.25) -> bool:
         """A positive quantity still counts as 'close in flight'."""
         deadline = self.clock() + timeout
         while True:

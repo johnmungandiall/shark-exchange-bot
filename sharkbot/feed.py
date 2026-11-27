@@ -107,6 +107,40 @@ def _socket_tick(
     return Tick(price=price, at=clock(), symbol=sym, raw=data)
 
 
+def _agg_trade_tick(
+    data: Any, symbol: str, clock: Callable[[], float]
+) -> Tick | None:
+    """Turn one ``aggTrade`` payload into a :class:`Tick`.
+
+    The per-trade stream is the finest price update the exchange publishes: it
+    fires on every fill, while the ``24hrTicker`` snapshot only refreshes every
+    few seconds.  Relying on the snapshot alone means a base-line touch or a
+    breakout between snapshots is only acted on the next snapshot -- the
+    "next tick" delay.  The trade stream closes that gap.
+    """
+    if not isinstance(data, dict):
+        return None
+    price = _last_price(data)
+    if price is None:
+        # aggTrade carries the price in ``p`` (string); the generic parser
+        # recognises the common keys, so fall back to it explicitly.
+        try:
+            raw_price = data.get("p")
+            if raw_price is None:
+                return None
+            price = float(raw_price)
+        except (TypeError, ValueError):
+            return None
+        if (
+            price <= 0
+            or price != price
+            or price in (float("inf"), float("-inf"))
+        ):
+            return None
+    sym = str(data.get("s") or symbol).upper() or symbol
+    return Tick(price=price, at=clock(), symbol=sym, raw=data)
+
+
 class SocketPriceFeed:
     """Real-time last-price feed over the exchange's public Socket.IO stream.
 
@@ -144,6 +178,9 @@ class SocketPriceFeed:
         self._check_interval_s = 10.0
         self._stale_after_s = 30.0
         self._last_tick_at = 0.0
+        # Fired on every freshly cached tick so the bot loop can wake the
+        # moment a new price arrives instead of waiting out the poll interval.
+        self._new_tick_event = threading.Event()
 
     # ------------------------------------------------------------- lifecycle
     def start(self) -> None:
@@ -176,7 +213,19 @@ class SocketPriceFeed:
         tick = self.read()
         return None if tick is None else tick.price
 
-    # ------------------------------------------------------------- socket
+    def wait_for_new_tick(self, timeout: float) -> bool:
+            """Block up to ``timeout`` seconds for a freshly cached tick.
+
+            Returns True when a new tick arrived within the window (the caller
+            should then re-read immediately), False on timeout.  This lets the
+            bot react to each price move as it lands instead of sampling on a
+            fixed slow cadence.
+            """
+            fired = self._new_tick_event.wait(max(0.0, timeout))
+            self._new_tick_event.clear()
+            return fired
+
+        # ------------------------------------------------------------- socket
     def _run(self) -> None:
         try:
             import socketio
@@ -206,8 +255,13 @@ class SocketPriceFeed:
         @sio.event
         def connect():  # type: ignore[no-redef]
             topic = f"{self.symbol.lower()}@ticker"
-            sio.emit("subscribe", {"params": [topic]})
-            LOGGER.info("feed socket connected; subscribed to %s", topic)
+            trade_topic = f"{self.symbol.lower()}@aggTrade"
+            sio.emit("subscribe", {"params": [topic, trade_topic]})
+            LOGGER.info(
+                "feed socket connected; subscribed to %s and %s",
+                topic,
+                trade_topic,
+            )
 
         @sio.event
         def connect_error(data):  # type: ignore[no-redef]
@@ -221,6 +275,17 @@ class SocketPriceFeed:
                 with self._lock:
                     self._latest = tick
                     self._last_tick_at = time.time()
+                self._new_tick_event.set()
+
+        @sio.on("aggTrade")
+        def on_agg_trade(data):
+            """Per-trade price updates: the primary price source."""
+            tick = _agg_trade_tick(data, self.symbol, self.clock)
+            if tick is not None:
+                with self._lock:
+                    self._latest = tick
+                    self._last_tick_at = time.time()
+                self._new_tick_event.set()
 
         connected = False
         try:
