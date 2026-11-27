@@ -41,7 +41,7 @@ from .tunables import (
 LOGGER = logging.getLogger("sharkbot.orchestrator")
 
 # how long to wait before retrying a failed square-off
-CLOSE_RETRY_BACKOFF_S = (0.0, 1.0, 2.0, 5.0, 10.0)
+CLOSE_RETRY_BACKOFF_S = (0.0, 0.2, 0.4, 0.6, 2.0)
 
 # a Stop must never turn into an unbounded close loop; the exchange allows one
 # position per pair, so this is already generous headroom for stray legs
@@ -269,10 +269,16 @@ class Orchestrator:
         cycles = 0
         try:
             while self._halted_reason is None and not self._stop_requested:
-                self.cycle()
+                result = self.cycle()
                 cycles += 1
                 if max_cycles is not None and cycles >= max_cycles:
                     break
+                if result.action == "busy-skip":
+                    # An order action was settling, so the tick that already
+                    # met the trigger was not acted on yet: retry on the same
+                    # cached tick now, never waiting for the next one.
+                    self._sleep_interruptible(0.05)
+                    continue
                 self._wait_next_feed_tick()
             if self._stop_requested:
                 LOGGER.warning("stop requested — leaving the loop")
@@ -376,6 +382,13 @@ class Orchestrator:
         if self._close_not_before > now and self.engine.side is Side.NONE:
             # a square-off is still settling: keep the watermark frozen
             self.engine.set_flat_suppressed(True)
+
+        if self._busy:
+            # An order action is still settling.  Do not hand this tick to the
+            # engine now: when the action finishes, the loop retries on the
+            # SAME cached tick, so a trigger already met by the previous tick
+            # is honoured without waiting for a fresh one to arrive.
+            return CycleResult(tick=tick, decision=Decision.NONE, action="busy-skip")
 
         decision = self.engine.on_tick(price, now)
         result = CycleResult(tick=tick, decision=decision)
@@ -1044,7 +1057,7 @@ class Orchestrator:
         if cached is None:
             return None
         view = dict(cached)
-        view["notional"] = round(cached["quantity"] * cached["entry_price"], 2)
+        view["notional"] = round(cached["quantity"] * cached["entry_price"], 0)
         view["mark"] = self._mark_price
         view["unrealised_pnl"] = None
         if (
