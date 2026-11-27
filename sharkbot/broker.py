@@ -47,6 +47,19 @@ class BrokerError(RuntimeError):
     """A trading action could not be completed safely."""
 
 
+def _is_access_denied(exc: SharkError) -> bool:
+    """True when the exchange DENIED access to the API key (403 + 4002).
+
+    This is a permission refusal, not a transient failure: the key is valid
+    and the signature is accepted, but the key is not authorized for the
+    endpoint.  Retrying cannot help, so it must never be treated as retryable.
+    """
+    # A server failure is a real problem, whatever code it carries.
+    if exc.status is not None and exc.status >= 500:
+        return False
+    return exc.status == 403 and exc.code == 4002
+
+
 def _is_refused_preference(exc: SharkError) -> bool:
     """True when the exchange REFUSED the preference rather than failing.
 
@@ -384,7 +397,17 @@ class Broker:
     def open_position(self, symbol: str | None = None) -> Position | None:
         """The single open position for this symbol, or ``None`` when flat."""
         symbol = (symbol or self.symbol).upper()
-        for record in self.client.positions("OPEN", symbol):
+        try:
+            records = self.client.positions("OPEN", symbol)
+        except SharkError as exc:
+            if _is_access_denied(exc):
+                raise BrokerError(
+                    f"the API key is not authorized to read positions ({exc}) — "
+                    "regenerate it in the Shark Exchange account with the "
+                    "required permissions; without the book the bot cannot trade"
+                ) from exc
+            raise
+        for record in records:
             position = Position.from_payload(record)
             if position is None:
                 # unreadable record: refuse to pretend the book is flat
