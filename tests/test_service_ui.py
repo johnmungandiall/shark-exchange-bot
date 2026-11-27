@@ -643,6 +643,28 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(restarted.config.api_key, "k")
         self.assertEqual(restarted.config.api_secret, "s")
 
+    def test_clear_api_settings_removes_saved_credentials(self):
+        service = make_service(self.tmp)
+        self.assertTrue(service.update_api_settings(
+            {"api_key": "k1", "api_secret": "s1"}
+        )["ok"])
+        self.assertTrue(service.config.api_key)
+
+        result = service.clear_api_settings()
+        self.assertTrue(result["ok"], result.get("message"))
+        self.assertEqual(service.config.api_key, "")
+        self.assertEqual(service.config.api_secret, "")
+        saved = StateStore(service.config.state_file).load().api_params
+        self.assertIsNone(saved)
+        self.assertFalse(service.snapshot()["api_settings"]["configured"])
+
+    def test_clear_api_settings_blocks_start_until_readded(self):
+        service = make_service(self.tmp)
+        service.clear_api_settings()
+        result = service.start(live=False)
+        self.assertFalse(result["ok"])
+        self.assertIn("Config", result["message"])
+
     def test_update_symbol_settings_applies_and_persists(self):
         service = make_service(self.tmp)
         result = service.update_symbol_settings({"symbol": "btcinr"})

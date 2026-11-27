@@ -152,6 +152,8 @@ class UiServer:
                 else body
             )
             return self.service.update_api_settings(values)
+        if name == "clear-api-settings":
+            return self.service.clear_api_settings()
         if name == "import":
             return self.service.import_settings(body)
         return {"ok": False, "message": f"unknown action {name!r}"}

@@ -658,8 +658,10 @@
         They bind when the bot starts. Leave a field blank to keep its current
         value.
       </p>
-      <div style="margin-top:8px">
+      <div style="margin-top:8px;display:flex;gap:8px">
         <button type="button" class="primary" id="btnSaveApiCfg">Save credentials</button>
+        <button type="button" class="danger" id="btnDeleteApiCfg"
+                style="display:none" title="Remove the saved credentials">Delete credentials</button>
       </div>
     </div>
   </div>
@@ -1941,6 +1943,8 @@ function renderApiCfg() {
       el.placeholder = values.configured ? "saved — leave blank to keep" : "not set";
     }
   });
+  const delBtn = $("btnDeleteApiCfg");
+  if (delBtn) delBtn.style.display = values.configured ? "" : "none";
 }
 
 function openApiConfig() {
@@ -1971,11 +1975,30 @@ function saveApiCfg() {
   });
 }
 
+function deleteApiCfg() {
+  if (busy) return;
+  const values = (currentState && currentState.api_settings) || {};
+  if (!values.configured) {
+    showApiCfgStatus("err", "No credentials to delete.");
+    return;
+  }
+  showApiCfgStatus("", "Deleting credentials…");
+  act("clear-api-settings", {}, () => {
+    dirtyApiCfg.clear();
+    renderApiCfg();
+    showApiCfgStatus(
+      "ok",
+      "Deleted — the bot will refuse to start until new credentials are added."
+    );
+  });
+}
+
 $("btnOpenConfig").addEventListener("click", openApiConfig);
 $("btnCloseApiConfig").addEventListener("click", () => $("apiConfigDialog").close());
 $("btnCloseApiConfigTop").addEventListener("click", () => $("apiConfigDialog").close());
 $("apiConfigDialog").addEventListener("close", () => showApiCfgStatus("", ""));
 $("btnSaveApiCfg").addEventListener("click", saveApiCfg);
+$("btnDeleteApiCfg").addEventListener("click", deleteApiCfg);
 
 /* ------------------------------------------- quick order inputs (top ribbon)
    Leverage, margin per trade and fixed quantity are the three numbers that

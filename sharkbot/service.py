@@ -742,6 +742,34 @@ class BotService:
             "api_settings": api_settings_view(self.config),
         }
 
+    def clear_api_settings(self) -> dict[str, Any]:
+        """Remove the saved API credentials.
+
+        The bot then refuses to start until new credentials are added via the
+        Config button.  Nothing is logged; the secrets are simply dropped.
+        """
+        store = StateStore(self.config.state_file)
+        state = store.load()
+        state.api_params = None
+        try:
+            store.save(state)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "message": f"could not clear the API credentials: {exc}",
+            }
+        self.config.api_key = ""
+        self.config.api_secret = ""
+        LOGGER.info("API credentials cleared")
+        return {
+            "ok": True,
+            "message": (
+                "credentials cleared — the bot will refuse to start until new "
+                "ones are added via Config"
+            ),
+            "api_settings": api_settings_view(self.config),
+        }
+
     def refresh_symbols(self) -> None:
         """Refresh the listed-pair cache.  Never raises, never blocks the loop."""
         if self._symbols_fetcher is None:
