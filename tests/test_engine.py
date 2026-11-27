@@ -274,7 +274,7 @@ class EntryZoneTests(unittest.TestCase):
         self.assertIs(engine.on_tick(100.005, 1.0), Decision.ENTER_CALL)
 
     def test_outside_the_band_waits_for_a_pullback(self):
-        engine = IndexCrossEngine(params(entry_zone_pct=0.01))
+        engine = IndexCrossEngine(params(entry_zone_pct=0.01, entry_delay_s=1.0))
         engine.on_tick(100.0, 0.0)
         self.assertIs(engine.on_tick(100.5, 1.0), Decision.NONE)  # far above
         self.assertIs(engine.on_tick(100.4, 2.0), Decision.NONE)  # still far

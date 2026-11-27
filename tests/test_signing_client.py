@@ -50,7 +50,7 @@ class FakeTransport:
         self.calls = []
         self.response = response if response is not None else {"ok": True}
 
-    def __call__(self, method, url, *, body=None, headers=None):
+    def __call__(self, method, url, *, body=None, headers=None, raw_ok=False):
         self.calls.append(
             {
                 "method": method,
@@ -165,6 +165,51 @@ class RateLimiterTests(unittest.TestCase):
     def test_everything_else_uses_the_default_bucket(self):
         limiter = RateLimiter()
         self.assertEqual(limiter.bucket_for("GET", "/v1/positions/OPEN"), "default")
+
+
+class RawOkParsingTests(unittest.TestCase):
+    """Non-JSON 2xx responses: raw bytes ONLY for the listen-key DELETE
+    (raw_ok=True); every other endpoint keeps retry-on-parse-error."""
+
+    def _fake_urlopen(self, body: bytes):
+        class Resp:
+            def __init__(self):
+                self.headers = {"Date": "Fri, 27 Nov 2026 12:00:00 GMT"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return body
+
+        return mock.patch("urllib.request.urlopen", return_value=Resp())
+
+    def _client(self):
+        client = SharkClient(
+            "k", "s", "https://api.example.test", timeout=1.0, max_retries=1
+        )
+        client.clock_sync = type(
+            "CS", (), {"now": lambda self: 1700000000.0}
+        )()
+        return client
+
+    def test_listen_key_delete_non_json_2xx_returned_raw_with_raw_ok(self):
+        client = self._client()
+        with self._fake_urlopen(b"Listen key deleted successfully."):
+            out = client.delete(
+                "/v1/retail/listen-key", {"listenKey": "x"}, raw_ok=True
+            )
+        self.assertEqual(out, b"Listen key deleted successfully.")
+
+    def test_other_endpoint_non_json_2xx_is_retried_then_raises(self):
+        client = self._client()
+        with self._fake_urlopen(b"not json"):
+            with self.assertRaises(SharkError) as ctx:
+                client.delete("/v1/order/delete-order", {"id": 1})
+        self.assertTrue(ctx.exception.retryable)
 
 
 if __name__ == "__main__":

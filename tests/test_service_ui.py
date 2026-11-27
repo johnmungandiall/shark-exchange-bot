@@ -342,12 +342,15 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(fresh.realised_pnl, 0.0)
         self.assertIsNone(fresh.ladders_rung)
 
-    def test_reset_pnl_is_rejected_in_live_mode(self):
+    def test_reset_pnl_allowed_in_live_mode_changes_counters(self):
         service = make_service(self.tmp)
         service.config.live = True
         result = service.reset_pnl()
-        self.assertFalse(result["ok"])
-        self.assertIn("PAPER", result["message"])
+        self.assertTrue(result["ok"], result.get("message"))
+        self.assertIn("P&L reset", result["message"])
+        state = StateStore(service.config.state_file).load()
+        self.assertEqual(state.realised_pnl, 0.0)
+        self.assertIsNone(state.ladders_rung)
 
     def test_a_builder_failure_is_reported_not_raised(self):
         config = make_config(self.tmp)

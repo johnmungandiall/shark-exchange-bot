@@ -496,7 +496,7 @@ class LiveRealisedPnlTests(unittest.TestCase):
         bot, feed, clock, broker, _ = build(self.tmp, live=True)
         seen = {}
 
-        def settled(position_id, symbol=None):
+        def settled(position_id, symbol=None, timeout=8.0, interval=0.5):
             seen["position_id"] = position_id
             return 42.5
 

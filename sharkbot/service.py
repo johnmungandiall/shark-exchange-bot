@@ -103,6 +103,8 @@ class BotService:
         symbols_fetcher: Callable[[], list[str]] | None = None,
         contracts_fetcher: Callable[[], list[dict[str, Any]]] | None = None,
         contracts_interval: float = 60.0,
+        settlement_fetcher: Callable[[], dict[str, Any] | None] | None = None,
+        settlement_interval: float = 30.0,
     ) -> None:
         self.config = config
         self._builder = builder
@@ -147,6 +149,16 @@ class BotService:
         self._wallet_thread: threading.Thread | None = None
         self._wallet_stop = threading.Event()
         self._wallet_lock = threading.Lock()
+
+        # Settlement P&L statement as the EXCHANGE booked it, cached by the same
+        # background-poll pattern so /api/state never blocks on a network call.
+        self._settlement_fetcher = settlement_fetcher
+        self._settlement_interval = max(10.0, float(settlement_interval))
+        self._settlement: dict[str, Any] | None = None
+        self._settlement_error: str | None = None
+        self._settlement_thread: threading.Thread | None = None
+        self._settlement_stop = threading.Event()
+        self._settlement_lock = threading.Lock()
 
         # Listed contracts for the pair dropdown.  Populated from the exchange
         # (best-effort, never blocking the bot loop); used to validate a symbol
@@ -992,6 +1004,38 @@ class BotService:
     def stop_wallet_refresh(self) -> None:
         self._wallet_stop.set()
 
+    def start_settlement_refresh(self) -> None:
+        """Begin polling the exchange's settlement ledger in the background."""
+        if self._settlement_fetcher is None or self._settlement_thread is not None:
+            return
+        thread = threading.Thread(
+            target=self._settlement_loop, name="sharkbot-settlement", daemon=True
+        )
+        self._settlement_thread = thread
+        thread.start()
+
+    def stop_settlement_refresh(self) -> None:
+        self._settlement_stop.set()
+
+    def _settlement_loop(self) -> None:
+        self._refresh_settlement()
+        while not self._settlement_stop.wait(self._settlement_interval):
+            self._refresh_settlement()
+
+    def _refresh_settlement(self) -> None:
+        """Read-only settlement poll. Never raises, never blocks the bot loop."""
+        if self._settlement_fetcher is None:
+            return
+        try:
+            statement = self._settlement_fetcher()
+        except Exception as exc:  # noqa: BLE001 - reported on the dashboard
+            with self._settlement_lock:
+                self._settlement_error = f"{type(exc).__name__}: {exc}"
+            return
+        with self._settlement_lock:
+            self._settlement = statement
+            self._settlement_error = None
+
     def _wallet_loop(self) -> None:
         self._refresh_wallet()
         while not self._wallet_stop.wait(self._wallet_interval):
@@ -1118,6 +1162,31 @@ class BotService:
         with self._wallet_lock:
             payload["wallet"] = self._wallet
             payload["wallet_error"] = self._wallet_error
+        # T8 — headline = wallet delta since session start (raw API values at
+        # Start, persisted in state/recon-final/wallet-baseline.json), plus the
+        # month-to-date realised-net / conditional rebate row (only recorded
+        # when a ledger row for the rebate actually appears).
+        session = self._session_meta()
+        payload["session"] = session
+        if payload.get("wallet") and isinstance(payload["wallet"], dict):
+            cur = payload["wallet"].get("walletBalance")
+            base = session.get("start_wallet")
+            try:
+                cur_f = float(cur)
+                base_f = float(base)
+                payload["wallet_delta_since_start"] = round(cur_f - base_f, 2)
+            except (TypeError, ValueError):
+                payload["wallet_delta_since_start"] = None
+        else:
+            payload["wallet_delta_since_start"] = None
+        with self._settlement_lock:
+            if self._settlement is not None:
+                settlement = dict(self._settlement)
+                settlement["trades"] = settlement.get("trades", [])[:25]
+                payload["settlement"] = settlement
+            else:
+                payload["settlement"] = None
+            payload["settlement_error"] = self._settlement_error
         with self._lock:
             payload["available_symbols"] = list(self._available_symbols or [])
             payload["symbols_error"] = self._symbols_error
@@ -1126,3 +1195,244 @@ class BotService:
             payload["contracts_at"] = self._contracts_at
             payload["contracts_error"] = self._contracts_error
         return payload
+
+    # ------------------------------------------------------------ session meta
+    def _session_meta(self) -> dict[str, Any]:
+        """Persisted session-start wallet (raw API value at Start) + counters.
+
+        start_wallet is read from state/recon-final/wallet-baseline.json when
+        present (written at session start); otherwise falls back to the current
+        wallet so the UI still has a delta of zero.
+        """
+        from pathlib import Path
+        base_path = Path(__file__).resolve().parents[1] / "state" / "recon-final" / "wallet-baseline.json"
+        start_wallet = None
+        try:
+            if base_path.exists():
+                import json as _json
+                data = _json.loads(base_path.read_text(encoding="utf-8"))
+                start_wallet = data.get("walletBalance") or data.get("start_balance")
+        except Exception:  # noqa: BLE001
+            start_wallet = None
+        if start_wallet is None and self._wallet:
+            start_wallet = self._wallet.get("walletBalance")
+        # month-to-date realised net + conditional rebate: the rebate row is
+        # only recorded when a ledger row for it appears (none seen so far).
+        mtd = {
+            "realised_net": None,
+            "commission": None,
+            "gst": None,
+            "funding": None,
+            "tds": None,
+            "clearance": None,
+            "rebate_eligibility": "conditional",
+            "rebate_recorded": None,
+        }
+        ledger_path = Path(__file__).resolve().parents[1] / "state" / "ledger_transactions.jsonl"
+        try:
+            if ledger_path.exists():
+                import json as _json
+                sums = {"REALIZED_PNL": 0.0, "COMMISSION": 0.0,
+                        "GST_ON_COMMISSION": 0.0, "GST_ON_FUNDING_FEE": 0.0,
+                        "FUNDING": 0.0, "TDS": 0.0,
+                        "CLEARANCE_FEE": 0.0, "GST_ON_CLEARANCE_FEE": 0.0,
+                        "REBATE": 0.0, "REFUND": 0.0}
+                for line in ledger_path.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    rec = _json.loads(line)
+                    typ = str(rec.get("type") or "")
+                    try:
+                        amt = float(rec.get("amount") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if typ in sums:
+                        sums[typ] += amt
+                mtd["realised_net"] = round(sums["REALIZED_PNL"], 2)
+                mtd["commission"] = round(sums["COMMISSION"], 2)
+                mtd["gst"] = round(sums["GST_ON_COMMISSION"]
+                                    + sums["GST_ON_FUNDING_FEE"]
+                                    + sums["GST_ON_CLEARANCE_FEE"], 2)
+                mtd["funding"] = round(sums["FUNDING"], 2)
+                mtd["tds"] = round(sums["TDS"], 2)
+                mtd["clearance"] = round(sums["CLEARANCE_FEE"], 2)
+                rebate = sums["REBATE"] + sums["REFUND"]
+                mtd["rebate_recorded"] = round(rebate, 2) if rebate != 0.0 else None
+        except Exception:  # noqa: BLE001
+            pass
+        # ---- T5: cost awareness (display only, ESTIMATED preview) --------
+        cost_awareness = {"samples": [], "daily": None}
+        try:
+            from datetime import datetime, timezone
+            from collections import defaultdict
+            trades_path = Path(__file__).resolve().parents[1] / "state" / "ledger_trades.jsonl"
+            groups = defaultdict(list)
+            if trades_path.exists():
+                for line in trades_path.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    rec = _json.loads(line)
+                    pid = str(rec.get("positionId") or "")
+                    if pid:
+                        groups[pid].append(rec)
+            TAKER, MAKER, GST = 0.0004, 0.00016, 0.18
+            for pid, rows in list(groups.items())[:10]:
+                buy = [r for r in rows if r.get("side") == "BUY"]
+                sell = [r for r in rows if r.get("side") == "SELL"]
+                if not buy or not sell:
+                    continue
+                try:
+                    entry = float(buy[0].get("price") or 0)
+                    exit_ = float(sell[0].get("price") or 0)
+                    qty = abs(float(buy[0].get("quantity") or 0))
+                except (TypeError, ValueError):
+                    continue
+                if qty <= 0:
+                    continue
+                nte = entry * qty
+                ntx = exit_ * qty
+                tt = (nte + ntx) * TAKER * (1 + GST)
+                mt = (nte * MAKER + ntx * TAKER) * (1 + GST)
+                mm = (nte + ntx) * MAKER * (1 + GST)
+                cost_awareness["samples"].append({
+                    "position": pid[:8],
+                    "entry": entry, "exit": exit_, "qty": qty,
+                    "achieved_gross_move_pts": round(abs(exit_ - entry), 2),
+                    "round_trip_cost_inr": round(tt, 2),
+                    "round_trip_cost_pts": round(tt / qty, 2),
+                    "breakeven_tt_pts": round(tt / qty, 2),
+                    "breakeven_mt_pts": round(mt / qty, 2),
+                    "breakeven_mm_pts": round(mm / qty, 2),
+                })
+            d = {"gross": 0.0, "fees": 0.0}
+            rec_time = None
+            for line in ledger_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                rec = _json.loads(line)
+                rec_time = str(rec.get("time") or "")[:10]
+                typ = str(rec.get("type") or "")
+                try:
+                    amt = float(rec.get("amount") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if typ == "REALIZED_PNL":
+                    d["gross"] += amt
+                elif typ in ("COMMISSION", "GST_ON_COMMISSION"):
+                    d["fees"] += amt
+            if d["gross"] and rec_time:
+                net = d["gross"] + d["fees"]
+                cost_awareness["daily"] = {
+                    "date": rec_time, "gross": round(d["gross"], 2),
+                    "fees": round(d["fees"], 2), "net": round(net, 2),
+                    "fees_pct_gross": round(abs(d["fees"]) / abs(d["gross"]) * 100, 2),
+                }
+        except Exception:  # noqa: BLE001 - display only, never break snapshot
+            pass
+        started_at = self.started_at
+        # ---- T8: provisional settling state ------------------------------
+        settling = False
+        settle_window_s = 18.8  # p99 lag (13.8s) + 5s margin
+        baseline_ep = None
+        baseline_at_str = None
+        windowed_net = None
+        try:
+            # 1) any ledger row newer than settle_window_s ago => pending debits
+            newest_row = None
+            for line in ledger_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = _json.loads(line)
+                except Exception:  # noqa: BLE001
+                    continue
+                ts = str(rec.get("time") or "")
+                if ts and (newest_row is None or ts > newest_row):
+                    newest_row = ts
+            if newest_row:
+                from datetime import datetime as _dt, timezone as _tz
+                try:
+                    row_ep = _dt.fromisoformat(
+                        newest_row.replace("Z", "+00:00")).timestamp()
+                    if time.time() - row_ep < settle_window_s:
+                        settling = True
+                except Exception:  # noqa: BLE001
+                    pass
+            # windowed ledger net over [baseline exchange time, now]
+            try:
+                import os as _os
+                baseline_ep = _os.path.getmtime(base_path) + 86.0
+            except Exception:  # noqa: BLE001
+                baseline_ep = None
+            if baseline_ep is not None:
+                from datetime import datetime as _dt, timezone as _tz
+                baseline_at_str = _dt.fromtimestamp(
+                    baseline_ep, tz=_tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                windowed_net = 0.0
+                for line in ledger_path.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        rec = _json.loads(line)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    ts = str(rec.get("time") or "")
+                    if not ts:
+                        continue
+                    try:
+                        r_ep = _dt.fromisoformat(
+                            ts.replace("Z", "+00:00")).timestamp()
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if r_ep < baseline_ep:
+                        continue
+                    typ = str(rec.get("type") or "")
+                    try:
+                        amt = float(rec.get("amount") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if typ in ("REALIZED_PNL", "COMMISSION", "GST_ON_COMMISSION",
+                               "GST_ON_FUNDING_FEE", "FUNDING", "TDS",
+                               "CLEARANCE_FEE", "GST_ON_CLEARANCE_FEE",
+                               "REBATE", "REFUND"):
+                        windowed_net += amt
+            # 2) ledger-vs-wallet disagreement beyond ₹0.02, only on flat ticks
+            if not settling and start_wallet is not None and windowed_net is not None:
+                cur_w = None
+                if self._wallet and isinstance(self._wallet, dict):
+                    try:
+                        cur_w = float(self._wallet.get("walletBalance"))
+                    except (TypeError, ValueError):
+                        cur_w = None
+                last_reason = None
+                try:
+                    ticks = Path(__file__).resolve().parents[1] / "state" / "wallet_ticks.jsonl"
+                    lines = ticks.read_text(encoding="utf-8").splitlines()
+                    if lines:
+                        last_reason = _json.loads(lines[-1]).get("reason")
+                except Exception:  # noqa: BLE001
+                    pass
+                flat = last_reason in (None, "scheduled", "safety-net")
+                if cur_w is not None and flat:
+                    wallet_delta = cur_w - float(start_wallet)
+                    if abs(wallet_delta - windowed_net) > 0.02:
+                        settling = True
+        except Exception:  # noqa: BLE001
+            pass
+        return {
+            "start_wallet": start_wallet,
+            "started_at": started_at,
+            "baseline_at": baseline_at_str,
+            "baseline_exchange_epoch": baseline_ep,
+            "windowed_ledger_net": (
+                round(windowed_net, 2) if windowed_net is not None else None
+            ),
+            "settled_trades": (
+                len(self._settlement.get("trades", []))
+                if self._settlement and isinstance(self._settlement, dict)
+                else 0
+            ),
+            "month_to_date": mtd,
+            "cost_awareness": cost_awareness,
+            "settling": settling,
+        }

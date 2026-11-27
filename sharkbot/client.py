@@ -338,6 +338,7 @@ class SharkClient:
         *,
         body: bytes | None = None,
         headers: dict[str, str] | None = None,
+        raw_ok: bool = False,
     ) -> Any:
         request = urllib.request.Request(url, data=body, method=method)
         merged = dict(DEFAULT_HEADERS)
@@ -369,8 +370,18 @@ class SharkClient:
         try:
             return json.loads(raw.decode("utf-8", errors="replace"))
         except json.JSONDecodeError as exc:
+            # A 2xx success answered with plain text.  This is the *normal*
+            # reply shape for exactly one endpoint (the listen-key DELETE,
+            # "Listen key deleted successfully."): it is returned raw only
+            # when the caller opted in with raw_ok=True.  Every other endpoint
+            # keeps the original retry-on-parse-error contract (a retryable
+            # SharkError), so a non-JSON success can never silently turn into
+            # bytes for an API that promises JSON.
+            if raw_ok:
+                return raw
             raise SharkError(
-                f"unreadable response from {url}: {raw[:200]!r}", retryable=True
+                f"unreadable response from {url}: {raw[:120]!r}",
+                retryable=True,
             ) from exc
 
     @staticmethod
@@ -422,7 +433,8 @@ class SharkClient:
         raise last or SharkError("request failed")
 
     # -------------------------------------------------------------- public
-    def request(self, method: str, path: str, params: dict[str, Any] | None = None) -> Any:
+    def request(self, method: str, path: str, params: dict[str, Any] | None = None,
+                *, raw_ok: bool = False) -> Any:
         """One API call.  ``params`` are query parameters for GET, body otherwise."""
         method = method.upper()
         public = self._is_public(path) and method == "GET"
@@ -443,7 +455,8 @@ class SharkClient:
                         "signature": sign(self._secret, query),
                         "accept": "*/*",
                     }
-                return self._execute(method, self._url(path, query), headers=headers)
+                return self._execute(method, self._url(path, query), headers=headers,
+                                    raw_ok=raw_ok)
 
             payload = dict(params or {})
             payload.setdefault("timestamp", self._timestamp())
@@ -460,6 +473,7 @@ class SharkClient:
                 self._url(path),
                 body=body_text.encode("utf-8"),
                 headers=headers,
+                raw_ok=raw_ok,
             )
 
         return self._with_retries(call)
@@ -470,8 +484,13 @@ class SharkClient:
     def post(self, path: str, payload: dict[str, Any]) -> Any:
         return self.request("POST", path, payload)
 
-    def delete(self, path: str, payload: dict[str, Any] | None = None) -> Any:
-        return self.request("DELETE", path, payload or {})
+    def delete(self, path: str, payload: dict[str, Any] | None = None,
+               *, raw_ok: bool = False) -> Any:
+        return self.request("DELETE", path, payload or {}, raw_ok=raw_ok)
+
+    def put(self, path: str, payload: dict[str, Any] | None = None,
+            *, raw_ok: bool = False) -> Any:
+        return self.request("PUT", path, payload or {}, raw_ok=raw_ok)
 
     # ------------------------------------------------------- typed helpers
     def exchange_info(self, market: str | None = None) -> dict[str, Any]:
@@ -515,6 +534,80 @@ class SharkClient:
         if symbol:
             params["symbol"] = symbol
         return _as_list(self.get("/v1/positions/CLOSED", params))
+
+    def all_closed_positions(
+        self, symbol: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Every settled position the exchange still reports, newest first.
+
+        The API caps the page at 100 and exposes no page/offset cursor, so the
+        available settlement window IS the latest 100 closed records.  Records
+        are deduplicated by positionId so a position never counts twice.
+        """
+        records = self.closed_positions(symbol, page_size=100)
+        seen: set[str] = set()
+        ledger: list[dict[str, Any]] = []
+        for record in records:
+            pid = str(record.get("positionId") or record.get("id") or "")
+            if pid:
+                if pid in seen:
+                    continue
+                seen.add(pid)
+            ledger.append(record)
+        return ledger
+
+    def settlement_statement(
+        self, symbol: str | None = None
+    ) -> dict[str, Any] | None:
+        """A broker-style settlement ledger straight from the exchange's books.
+
+        Every figure here is what the exchange itself booked on each CLOSED
+        position (``realizedProfit``) — nothing is derived locally.  Returns
+        None only when the history cannot be read, so an unreadable book is
+        never mistaken for zero profit.
+        """
+        try:
+            records = self.all_closed_positions(symbol)
+        except SharkError as exc:
+            LOGGER.warning("settlement history unavailable: %s", exc)
+            return None
+        trades: list[dict[str, Any]] = []
+        total = 0.0
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            realised = None
+            for key in ("realizedProfit", "realisedProfit"):
+                try:
+                    value = float(record.get(key))
+                except (TypeError, ValueError):
+                    continue
+                if value == value and value not in (float("inf"), float("-inf")):
+                    realised = value
+                    break
+            if realised is None:
+                continue
+            total += realised
+            trades.append(
+                {
+                    "position_id": str(
+                        record.get("positionId") or record.get("id") or ""
+                    ),
+                    "pair": str(record.get("contractPair") or ""),
+                    "side": str(record.get("positionType") or ""),
+                    "quantity": record.get("quantity"),
+                    "entry_price": record.get("entryPrice"),
+                    "realised": round(realised, 2),
+                    "closed_at": record.get("updatedAt") or record.get("createdAt"),
+                }
+            )
+        return {
+            "source": "exchange",
+            "window": "latest 100 settled positions (API cap)",
+            "realised_total": round(total, 2),
+            "count": len(trades),
+            "trades": trades,
+        }
 
     def open_orders(self, symbol: str | None = None) -> list[dict[str, Any]]:
         params: dict[str, Any] = {"sortOrder": "desc", "pageSize": "100"}

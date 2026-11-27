@@ -697,15 +697,29 @@
 
   <section style="order:2">
     <h2>P&amp;L</h2>
-    <div class="big" id="totalPnl">—</div>
+    <div class="big" id="sessionDelta" title="wallet balance now minus the wallet balance captured at session start">—</div>
+    <div class="big" id="totalPnl" style="display:none">—</div>
+    <span id="settlingTag" class="chip" style="display:none;background:#a33631;color:#fff">settling</span>
+    <p class="note" id="sessionDeltaLabel" style="margin:0 0 2px">Wallet Δ since session start (raw API values)</p>
+    <p class="note" id="baselineAt" style="margin:0 0 10px">baseline —</p>
     <div class="grid" style="margin-top:12px">
       <span class="k">Realised</span><span class="v mono" id="realised">0.00</span>
       <span class="k">Unrealised</span><span class="v mono" id="unrealised">—</span>
       <span class="k">Trades closed</span><span class="v mono" id="trades">0</span>
-      <span class="k">Bot fills (API)</span><span class="v mono" id="ordersPlaced" title="orders the bot placed, as the exchange recorded them">0</span>
+      <span class="k">Bot-filled orders (recent)</span><span class="v mono" id="ordersPlaced" title="recent-order-ring snapshot (by_bot && FILLED), not a session count">0</span>
       <span class="k">Cycles</span><span class="v mono" id="cycles">0</span>
       <span class="k">Uptime</span><span class="v mono" id="uptime">—</span>
+      <span class="k">Session started</span><span class="v mono" id="sessionStarted">—</span>
+      <span class="k">Gross realised</span><span class="v mono" id="sessGross">—</span>
+      <span class="k">Commission</span><span class="v mono" id="sessCommission">—</span>
+      <span class="k">GST</span><span class="v mono" id="sessGST">—</span>
+      <span class="k">Funding</span><span class="v mono" id="sessFunding">—</span>
+      <span class="k">TDS</span><span class="v mono" id="sessTDS">—</span>
+      <span class="k">Net</span><span class="v mono" id="sessNet">—</span>
+      <span class="k">Diff vs wallet</span><span class="v mono" id="sessDiff">—</span>
     </div>
+    <p class="note" id="mtdRebate">Month-to-date realised net and rebate eligibility (conditional) — loading…</p>
+    <p class="note" id="costAware" style="margin:6px 0 0">Cost awareness (ESTIMATED preview) — loading…</p>
     <div class="btn-group" style="margin-top:12px">
       <button type="button" id="btnResetPnl"
               title="Zeroes the realised P&L, trade count and ladder rung (PAPER and LIVE)">
@@ -714,7 +728,26 @@
     </div>
   </section>
 
-
+  <section class="wide" style="order:9">
+    <h2>Settlement P&amp;L — as the exchange booked it</h2>
+    <p class="note" id="settlementNote" style="margin:0 0 10px">loading…</p>
+    <div class="grid" style="margin-bottom:12px">
+      <span class="k">Realised (exchange)</span><span class="v mono" id="stlRealised">—</span>
+      <span class="k">Unrealised (M2M)</span><span class="v mono" id="stlUnrealised">—</span>
+      <span class="k">Settled trades</span><span class="v mono" id="stlTrades">—</span>
+    </div>
+    <div style="overflow-x:auto">
+      <table style="width:100%;border-collapse:collapse;font-size:12.5px">
+        <thead>
+          <tr>
+            <th>Closed (UTC)</th><th>Pair</th><th>Side</th><th>Qty</th>
+            <th>Entry</th><th>Realised</th>
+          </tr>
+        </thead>
+        <tbody id="settlementBody"></tbody>
+      </table>
+    </div>
+  </section>
 
   <div class="pair" style="order:3">
     <section>
@@ -990,8 +1023,8 @@ function renderOrders(data) {
   } else {
     const botCount = rows.filter((r) => r.by_bot && r.status === "FILLED").length;
     note.textContent =
-      `${rows.length} most recent order(s) — ${botCount} placed by this bot ` +
-      `(the rest were manual web trades).`;
+      `${rows.length} most recent order(s) — ${botCount} bot-filled in this ` +
+      `recent-order ring (snapshot, not a session count); the rest were manual web trades.`;
   }
 
   if (!rows.length) {
@@ -1012,6 +1045,107 @@ function renderOrders(data) {
       `<td class="${r.by_bot ? "pos" : "flat"}">${r.by_bot ? "bot" : "manual"}</td>` +
       `</tr>`;
   }).join("");
+}
+
+/* settlement statement (exchange-booked P&L) */
+function renderSettlement(data) {
+  const stl = data.settlement;
+  const stlNote = $("settlementNote");
+  if (stl && stl.realised_total !== undefined) {
+    setText("stlRealised", fmtMoney(stl.realised_total, true), cls(stl.realised_total));
+    setText("stlTrades", stl.count ?? 0);
+    const wal = data.wallet || {};
+    const mtm = Number(wal.unrealisedPnlIsolated || wal.unrealisedPnlCross || 0);
+    setText("stlUnrealised", fmtMoney(mtm, true), cls(mtm));
+    const body = $("settlementBody");
+    body.innerHTML = (stl.trades || []).map((t) => {
+      const side = t.side === "SHORT" ? "short" : (t.side === "LONG" ? "long" : (t.side || "—"));
+      const qty = t.quantity === undefined || t.quantity === null ? "—" : String(t.quantity);
+      const entry = t.entry_price === undefined || t.entry_price === null ? "—" : fmtPrice(t.entry_price);
+      const when = t.closed_at ? String(t.closed_at).replace("T", " ").slice(0, 19) : "—";
+      return `<tr><td>${when}</td><td>${t.pair || "—"}</td><td>${side}</td>` +
+        `<td>${qty}</td><td>${entry}</td><td class="${cls(t.realised)}">` +
+        `${fmtMoney(t.realised, true)}</td></tr>`;
+    }).join("");
+    stlNote.style.display = "none";
+  } else {
+    stlNote.style.display = "block";
+    stlNote.innerHTML = data.settlement_error
+      ? warnBadge("settlement: " + friendlyError(data.settlement_error))
+      : "Settlement ledger loading…";
+  }
+}
+
+/* session headline + breakdown (wallet delta since session start) */
+function renderSession(data) {
+    const s = data.session || {};
+  const delta = data.wallet_delta_since_start;
+  const tag = document.getElementById("settlingTag");
+  const baselineAt = document.getElementById("baselineAt");
+  if (baselineAt) {
+    baselineAt.textContent = data.session && data.session.baseline_at
+      ? "baseline " + data.session.baseline_at
+      : "baseline —";
+  }
+  if (tag) {
+    tag.style.display = s.settling ? "inline-block" : "none";
+  }
+  if (delta === undefined || delta === null) {
+    setText("sessionDelta", "—");
+  } else {
+    setText("sessionDelta", fmtMoney(delta, true), cls(delta));
+  }
+  if (s.started_at) {
+    setText("sessionStarted", new Date(s.started_at * 1000).toLocaleString());
+  } else {
+    setText("sessionStarted", "—");
+  }
+  const mtd = s.month_to_date || {};
+  const f = (v) => (v === undefined || v === null ? "—" : fmtMoney(v, true));
+  setText("sessGross", f(mtd.realised_net));
+  setText("sessCommission", f(mtd.commission));
+  setText("sessGST", f(mtd.gst));
+  setText("sessFunding", f(mtd.funding));
+  setText("sessTDS", f(mtd.tds));
+  const net = (mtd.realised_net ?? 0) + (mtd.commission ?? 0)
+    + (mtd.gst ?? 0) + (mtd.funding ?? 0) + (mtd.tds ?? 0)
+    + (mtd.clearance ?? 0);
+  setText("sessNet", fmtMoney(net, true), cls(net));
+  if (delta !== undefined && delta !== null) {
+    setText("sessDiff", fmtMoney(delta - net, true), cls(delta - net));
+  } else {
+    setText("sessDiff", "—");
+  }
+  const el = $("mtdRebate");
+  if (el) {
+    const reb = mtd.rebate_recorded;
+    if (reb !== undefined && reb !== null) {
+      el.innerHTML = `Month-to-date realised net ${fmtMoney(net, true)}; `
+        + `rebate recorded: ${fmtMoney(reb, true)} (ledger row present).`;
+    } else {
+      el.innerHTML = "Month-to-date realised net and rebate eligibility (conditional) "
+        + "— no rebate ledger row yet.";
+    }
+  }
+  const caEl = $("costAware");
+  if (caEl) {
+    const ca = data.cost_awareness;
+    let txt = "Cost awareness (ESTIMATED preview): ";
+    if (ca && ca.daily) {
+      const s = ca.daily;
+      txt += `today gross ${fmtMoney(s.gross, true)}, fees ${fmtMoney(s.fees, true)}, `
+        + `net ${fmtMoney(s.net, true)} (${s.fees_pct_gross}% of |gross|). `;
+    }
+    if (ca && ca.samples && ca.samples.length) {
+      const samp = ca.samples.slice(-3).map((x) =>
+        `${x.entry}→${x.exit} ₹${x.round_trip_cost_inr} (BE ${x.breakeven_tt_pts}pt)`
+      ).join(" · ");
+      txt += "Samples: " + samp;
+    } else {
+      txt += "no completed round trips yet.";
+    }
+    caEl.innerHTML = txt;
+  }
 }
 
 /* ------------------------------------------------------------------- state */
@@ -1061,6 +1195,8 @@ function render(data) {
   renderRibbonTimer(data, bot);
   renderSymbolSettings(data);
   renderOrders(data);
+  renderSettlement(data);
+  renderSession(data);
 
   /* restore the last-used mode on a fresh page load — only until the user
      overrides it; afterwards the user's own choice wins */
@@ -1130,7 +1266,8 @@ function render(data) {
   setText("totalPnl", fmtMoney(bot.total_pnl, true), cls(bot.total_pnl));
   setText("realised", fmtMoney(bot.realised_pnl, true), cls(bot.realised_pnl));
   setText("unrealised", fmtMoney(bot.unrealised_pnl, true), cls(bot.unrealised_pnl));
-  setText("trades", bot.trades ?? 0);
+  setText("trades", (data.session && data.session.settled_trades !== undefined)
+    ? data.session.settled_trades : (bot.trades ?? 0));
   // count only what the BOT placed (deviceType API), from the exchange's own
   // history — an in-memory counter resets on every restart and reads as zero
   const botFills = (data.recent_orders || [])
@@ -1138,6 +1275,8 @@ function render(data) {
   setText("ordersPlaced", botFills, botFills > 0 ? "pos" : "flat");
   setText("cycles", bot.cycles ?? 0);
   setText("uptime", fmtUptime(bot.uptime_s));
+
+  /* guards */
 
   /* wallet */
   const wallet = data.wallet;

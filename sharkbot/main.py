@@ -360,6 +360,9 @@ def cmd_ui(
     def fetch_wallet() -> dict:
         return make_history_client().futures_wallet(config.margin_asset)
 
+    def fetch_settlement() -> dict | None:
+        return make_history_client().settlement_statement(config.symbol)
+
     def fetch_symbols() -> list[str]:
         info = make_history_client().exchange_info(config.margin_asset)
         contracts = info.get("contracts") if isinstance(info, dict) else None
@@ -419,10 +422,12 @@ def cmd_ui(
         wallet_fetcher=fetch_wallet,
         symbols_fetcher=fetch_symbols,
         contracts_fetcher=fetch_contracts,
+        settlement_fetcher=fetch_settlement,
     )
     service.start_orders_refresh()
     service.start_wallet_refresh()
     service.start_contracts_refresh()
+    service.start_settlement_refresh()
     try:
         ui = UiServer(service, host=host, port=port, log_handler=handler)
     except OSError as exc:
@@ -441,9 +446,49 @@ def cmd_ui(
         print("\nShutting the dashboard down…")
     finally:
         service.stop_orders_refresh()
+        service.stop_settlement_refresh()
         service.stop()
         ui.shutdown()
         logging.getLogger().removeHandler(handler)
+    return 0
+
+
+def cmd_recon(config, args) -> int:
+    """Daily exchange-reconciled P&L report (read-only, never places orders)."""
+    import json
+    from pathlib import Path
+    from .client import SharkClient
+    from .pnl import DailyReconJob, PROFILES
+
+    client = SharkClient(
+        config.api_key,
+        config.api_secret,
+        config.api_base,
+        timeout=config.request_timeout_s,
+    )
+    profile = PROFILES.get(getattr(args, "profile", "") or "perp_sharkexchange")
+    if profile is None:
+        print(f"unknown profile: {args.profile} (choose from {sorted(PROFILES)})")
+        return 2
+    job = DailyReconJob(
+        client,
+        getattr(args, "symbol", None) or config.symbol,
+        config.margin_asset,
+        workdir=Path(args.out),
+        lot_size=profile.lot_size,
+    )
+    report = job.run_review(settlement_price=args.settlement_price, profile=profile)
+    # print the readable summary (skip the big rows table)
+    summary = {k: v for k, v in report.items() if k != "reconciliation"}
+    if "reconciliation" in report:
+        summary["reconciliation_counts"] = report["reconciliation"]["counts"]
+        summary["reconciliation_totals"] = report["reconciliation"]["totals"]
+    print(json.dumps(summary, indent=2, default=str))
+    print("full reconciliation report:", report.get("report_path"))
+    if report.get("reconciliation", {}).get("counts", {}).get("mismatched", 0):
+        print("mismatches present — see JSON report for details")
+        return 1
+    print("recon OK — no mismatches past tolerance")
     return 0
 
 
@@ -467,6 +512,28 @@ def main(argv: list[str] | None = None) -> int:
     status_parser.add_argument("-v", "--verbose", action="store_true")
     close_parser = sub.add_parser("close-all", help="square off open positions")
     close_parser.add_argument("-v", "--verbose", action="store_true")
+
+    recon_parser = sub.add_parser(
+        "recon", help="daily Exchange-Reconciled P&L report (read-only, no orders)"
+    )
+    recon_parser.add_argument(
+        "--settlement-price", type=float, default=None,
+        help="expiry settlement price for options held to expiry (optional)",
+    )
+    recon_parser.add_argument(
+        "--lot-size", type=float, default=None, help="option lot size (profile default used if omitted)"
+    )
+    recon_parser.add_argument(
+        "--symbol", default=None, help="symbol to reconcile (default: config symbol)"
+    )
+    recon_parser.add_argument(
+        "--profile", default="perp_sharkexchange",
+        help="P&L profile: perp_sharkexchange (live) or nse_options (not live)",
+    )
+    recon_parser.add_argument(
+        "--out", default="state/recon", help="report output directory"
+    )
+    recon_parser.add_argument("-v", "--verbose", action="store_true")
 
     ui_parser = sub.add_parser("ui", help="serve the web dashboard")
     ui_parser.add_argument("--host", default="127.0.0.1", help="bind address (localhost only)")
@@ -500,6 +567,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_status(config)
         if command == "close-all":
             return cmd_close_all(config)
+        if command == "recon":
+            return cmd_recon(config, args)
         if command == "ui":
             return cmd_ui(
                 config,
