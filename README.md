@@ -59,15 +59,43 @@ INDEX_CROSS_BOTTOM_TRAIL_PCT=0.05
 INDEX_CROSS_ENTRY_ZONE_PCT=0.01
 INDEX_CROSS_ENTRY_ZONE_TIMEOUT_SECONDS=5
 INDEX_CROSS_SEED_TICKS=1      INDEX_CROSS_SIDE_MODE=both
-STRATEGY_DELAY_ICX_ENTRY_MS=100   STRATEGY_DELAY_ICX_EXIT_MS=100
+STRATEGY_DELAY_ICX_ENTRY_ENABLED=false   STRATEGY_DELAY_ICX_EXIT_ENABLED=false
 INDEX_CROSS_TARGET_LADDER_ENABLED=true
 INDEX_CROSS_TARGET_LADDER_STEP=200
 INDEX_CROSS_TARGET_LADDER_MAX_GAP_ENABLED=true
 INDEX_CROSS_TARGET_LADDER_MAX_GAP=400
 INDEX_CROSS_TARGET_LADDER_SEED_TICKS=3
 ADVERSE_STOP_ENABLED=false    ADVERSE_STOP_PCT=10
+AUTO_ROUNDS_ENABLED=false     AUTO_ROUNDS_MODE=either
+AUTO_ROUNDS_SECONDS=0         AUTO_ROUNDS_PROFIT_INR=0
+AUTO_ROUNDS_PAUSE_SECONDS=0   AUTO_ROUNDS_START_AT=
 LIVE=false
 ```
+
+### Auto rounds — periodic start / stop
+
+`AUTO_ROUNDS_ENABLED=true` makes the bot trade in **rounds**: one round runs
+until the limit you set is reached, then every position is squared off, the bot
+rests for the pause, and the next round starts again with a fresh Base Line.
+
+- `AUTO_ROUNDS_MODE` — `time` (only the clock ends a round), `profit` (only the
+  profit target does), or `either` (whichever comes first, the default).
+- `AUTO_ROUNDS_SECONDS` — how long one round may trade.
+- `AUTO_ROUNDS_PROFIT_INR` — how much money the round must GAIN to end. It is
+  measured from the money in hand when the round started, so an earlier loss
+  never makes the target unreachable and banked profit is never counted twice.
+- `AUTO_ROUNDS_PAUSE_SECONDS` — how long to stay flat between rounds.
+- `AUTO_ROUNDS_START_AT` — `HH:MM` the **very first** round waits for, so a
+  session can be scheduled to begin at a particular time. Leave it empty to
+  start as soon as the bot does. A time that has already passed today starts
+  the first round immediately (it never idles for a whole day), and later
+  rounds are chained by the pause above — this is a start gate, not a daily
+  timer.
+
+Switching it on needs at least one usable limit; a round with no limit would
+never stop, so that combination is refused. The dashboard's **Auto rounds**
+panel edits all five values live, and the current round, its time left and this
+round's profit are shown on the main page.
 
 `EXCHANGE_URL` points at the website; the bot uses
 `https://api.sharkexchange.in` for the API unless `API_BASE_URL` is set.

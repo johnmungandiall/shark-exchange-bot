@@ -22,6 +22,7 @@ import logging
 import math
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import ROUND_DOWN, Decimal
 from typing import Any, Callable
 
@@ -36,9 +37,55 @@ ERR_MIN_NOTIONAL = 3010
 ERR_INSUFFICIENT_MARGIN = 3018
 ERR_LEVERAGE_LOCKED = {2305, 2306, 2312, 2313, 2314}
 
+# "The exchange will not change my preference" — refused, not broken.  The
+# account keeps whatever leverage / margin mode it already has and the bot
+# carries on, because placing an order never required this call to succeed.
+ERR_PREFERENCE_DENIED = {4002}
+
 
 class BrokerError(RuntimeError):
     """A trading action could not be completed safely."""
+
+
+def _is_access_denied(exc: SharkError) -> bool:
+    """True when the exchange DENIED access to the API key (403 + 4002).
+
+    This is a permission refusal, not a transient failure: the key is valid
+    and the signature is accepted, but the key is not authorized for the
+    endpoint.  Retrying cannot help, so it must never be treated as retryable.
+    """
+    # A server failure is a real problem, whatever code it carries.
+    if exc.status is not None and exc.status >= 500:
+        return False
+    return exc.status == 403 and exc.code == 4002
+
+
+def _is_refused_preference(exc: SharkError) -> bool:
+    """True when the exchange REFUSED the preference rather than failing.
+
+    Two shapes mean "you may not change this":
+      * the locked/dependency codes in ``ERR_LEVERAGE_LOCKED`` (a position or an
+        order exists, cross margin is not enabled, …);
+      * an access refusal — ``403`` with ``4002`` — which is what the live
+        exchange answered for ``update/preference`` on an API key that is not
+        allowed to change contract preferences.
+
+    Anything else (a 5xx, a bad signature, a network failure) is a real problem
+    and must keep raising.
+    """
+    code = exc.code
+    # A server failure is a real problem, whatever code it carries: never
+    # tolerate it, or a broken exchange would look like a refused preference.
+    if exc.status is not None and exc.status >= 500:
+        return False
+    if isinstance(code, int) and code in ERR_LEVERAGE_LOCKED:
+        return True
+    if isinstance(code, int) and code in ERR_PREFERENCE_DENIED:
+        return True
+    # 403 = the key may not change contract preferences.  That is still only a
+    # refusal: the account keeps its current leverage and margin mode, and a
+    # genuinely unusable key fails loudly later on the order itself.
+    return exc.status == 403
 
 
 @dataclass(frozen=True)
@@ -111,6 +158,41 @@ def _to_int(value: Any, default: int) -> int:
         return int(float(value))
     except (TypeError, ValueError):
         return default
+
+
+def _record_epoch(record: dict[str, Any]) -> float | None:
+    """When a position record settled, in epoch seconds (``None`` = unknown).
+
+    The exchange answers epoch milliseconds in some builds and an ISO-8601
+    string in others, so both shapes are accepted and anything unreadable
+    stays ``None`` instead of being guessed into the current time.
+    """
+    for key in ("updatedTime", "closeTime", "closedTime", "createdTime"):
+        raw = record.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, (int, float)):
+            number = float(raw)
+        else:
+            text = str(raw).strip()
+            if not text:
+                continue
+            try:
+                number = float(text)
+            except ValueError:
+                number = math.nan
+            if not math.isfinite(number):
+                try:
+                    return datetime.fromisoformat(
+                        text.replace("Z", "+00:00")
+                    ).timestamp()
+                except ValueError:
+                    continue
+        if not math.isfinite(number):
+            continue
+        # milliseconds since the epoch are ~1e12; seconds are ~1e9
+        return number / 1000.0 if abs(number) > 1e11 else number
+    return None
 
 
 def floor_to_step(value: float, precision: int) -> float:
@@ -274,14 +356,26 @@ class Broker:
 
     # ----------------------------------------------------------- preference
     def ensure_preferences(self) -> dict[str, Any]:
-        """Apply leverage and margin mode, tolerating a locked contract."""
+        """Apply leverage and margin mode, tolerating a REFUSED preference.
+
+        Placing an order never depends on this call succeeding: if the exchange
+        will not change the preference, the account simply keeps the leverage
+        and margin mode it already has.  Refusals are therefore tolerated by
+        CODE (``2305``/``2306``/``2312``/``2313``/``2314`` locked) and by the
+        access-denied pair the exchange actually returns — ``403`` with
+        ``4002``.  Leaving 4002 fatal stopped the whole bot loop at startup in
+        LIVE mode before a single order could be placed.
+
+        A genuinely unrelated failure still raises, so a real problem is never
+        hidden.
+        """
         self.rules  # fail early if the symbol is not listed
         try:
             return self.client.update_preference(
                 self.symbol, self.leverage, self.margin_mode
             )
         except SharkError as exc:
-            if isinstance(exc.code, int) and exc.code in ERR_LEVERAGE_LOCKED:
+            if _is_refused_preference(exc):
                 LOGGER.warning(
                     "leverage/margin mode could not be applied (%s) — keeping the "
                     "account's existing setting and carrying on",
@@ -303,7 +397,17 @@ class Broker:
     def open_position(self, symbol: str | None = None) -> Position | None:
         """The single open position for this symbol, or ``None`` when flat."""
         symbol = (symbol or self.symbol).upper()
-        for record in self.client.positions("OPEN", symbol):
+        try:
+            records = self.client.positions("OPEN", symbol)
+        except SharkError as exc:
+            if _is_access_denied(exc):
+                raise BrokerError(
+                    f"the API key is not authorized to read positions ({exc}) — "
+                    "regenerate it in the Shark Exchange account with the "
+                    "required permissions; without the book the bot cannot trade"
+                ) from exc
+            raise
+        for record in records:
             position = Position.from_payload(record)
             if position is None:
                 # unreadable record: refuse to pretend the book is flat
@@ -420,6 +524,92 @@ class Broker:
             raise BrokerError(f"exchange rejected the closing order: {exc}") from exc
         return self._await_flat()
 
+    # ------------------------------------------------------------ realised
+    @staticmethod
+    def _realised_of(record: dict[str, Any]) -> float | None:
+        """The settled result the exchange booked for one closed position."""
+        for key in ("realizedProfit", "realisedProfit", "realizedPnl", "realisedPnl"):
+            value = _to_float(record.get(key), math.nan)
+            if math.isfinite(value):
+                return value
+        return None
+
+    def realised_pnl_for(
+        self,
+        position_id: str,
+        *,
+        symbol: str | None = None,
+        timeout: float = 8.0,
+        interval: float = 0.5,
+    ) -> float | None:
+        """The exchange's own realised P&L for a position we just closed.
+
+        A CLOSED record appears only once the exchange has settled the close,
+        so this polls briefly instead of accepting the empty list it gets in
+        the first moment.  ``None`` means "not known yet" — never zero, and
+        never a number derived from a price or a balance.
+        """
+        if not position_id:
+            return None
+        symbol = (symbol or self.symbol).upper()
+        deadline = self.clock() + timeout
+        while True:
+            try:
+                records = self.client.positions("CLOSED", symbol)
+            except SharkError as exc:
+                LOGGER.warning("closed-position history unavailable: %s", exc)
+                return None
+            for record in records:
+                if not isinstance(record, dict):
+                    continue
+                record_id = str(
+                    record.get("positionId") or record.get("id") or ""
+                )
+                if record_id != position_id:
+                    continue
+                realised = self._realised_of(record)
+                if realised is not None:
+                    return realised
+            if self.clock() >= deadline:
+                LOGGER.warning(
+                    "no settled result for position %s after %.1fs — the P&L for "
+                    "this trade stays unknown rather than guessed",
+                    position_id,
+                    timeout,
+                )
+                return None
+            self.sleep(interval)
+
+    def closed_realised_pnl(
+        self, *, since_ts: float | None = None, symbol: str | None = None
+    ) -> tuple[float, int] | None:
+        """Sum of the exchange's realised results, plus how many trades.
+
+        ``None`` means the history could not be read — the caller must keep
+        its current figure instead of treating an unreadable book as zero.
+        """
+        symbol = (symbol or self.symbol).upper()
+        try:
+            records = self.client.closed_positions(symbol)
+        except SharkError as exc:
+            LOGGER.warning("closed-position history unavailable: %s", exc)
+            return None
+        total = 0.0
+        counted = 0
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            if since_ts is not None:
+                settled_at = _record_epoch(record)
+                if settled_at is not None and settled_at < since_ts:
+                    continue
+            realised = self._realised_of(record)
+            if realised is None:
+                continue
+            total += realised
+            counted += 1
+        return total, counted
+
     def scan_positions(self) -> tuple[list[Position], int]:
         """Every open position the account holds, plus how many were unreadable.
 
@@ -530,7 +720,7 @@ class Broker:
 
     # --------------------------------------------------------------- waiters
     def _await_position(
-        self, *, expect_open: bool, timeout: float = 6.0, interval: float = 0.4
+        self, *, expect_open: bool, timeout: float = 6.0, interval: float = 0.2
     ) -> Position | None:
         deadline = self.clock() + timeout
         while True:
@@ -543,7 +733,7 @@ class Broker:
                 return position
             self.sleep(interval)
 
-    def _await_flat(self, timeout: float = 8.0, interval: float = 0.5) -> bool:
+    def _await_flat(self, timeout: float = 8.0, interval: float = 0.25) -> bool:
         """A positive quantity still counts as 'close in flight'."""
         deadline = self.clock() + timeout
         while True:

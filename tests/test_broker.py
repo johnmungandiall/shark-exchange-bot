@@ -7,8 +7,10 @@ The rules object mirrors the live SOLINR contract as returned by
 from __future__ import annotations
 
 import unittest
+from datetime import datetime, timezone
 
 from sharkbot.broker import Broker, BrokerError, ContractRules, floor_to_step
+from sharkbot.client import SharkError
 from sharkbot.paper import PaperBroker
 
 SOLINR = ContractRules(
@@ -223,6 +225,96 @@ class BrokerCloseAllTests(unittest.TestCase):
         sent, still_open = broker.close_all()
         self.assertEqual(sent, 0)
         self.assertEqual(still_open, -1)  # unknown, never 0
+
+
+class RealisedFromExchangeTests(unittest.TestCase):
+    """Realised P&L is read from the exchange, never estimated."""
+
+    class Client:
+        def __init__(self, closed):
+            self.closed = list(closed)
+            self.calls = 0
+
+        def positions(self, status="OPEN", symbol=None):
+            self.calls += 1
+            if status.upper() != "CLOSED":
+                return []
+            return [dict(row) for row in self.closed]
+
+        def closed_positions(self, symbol=None, **kwargs):
+            self.calls += 1
+            return [dict(row) for row in self.closed]
+
+        def exchange_info(self, market=None):
+            return EXCHANGE_INFO
+
+    def make(self, closed):
+        client = self.Client(closed)
+        broker = Broker(
+            client,
+            symbol="SOLINR",
+            rules=SOLINR,
+            fixed_quantity=1.0,
+            sleep=lambda _s: None,
+        )
+        return broker, client
+
+    def test_the_settled_result_of_one_position_is_returned(self):
+        broker, _ = self.make([
+            {"positionId": "p1", "positionStatus": "CLOSED", "realizedProfit": "-504.5"},
+            {"positionId": "p2", "positionStatus": "CLOSED", "realizedProfit": "50.21"},
+        ])
+        self.assertAlmostEqual(broker.realised_pnl_for("p2"), 50.21)
+
+    def test_an_open_record_with_a_null_result_is_not_zero(self):
+        broker, client = self.make([
+            {"positionId": "p1", "positionStatus": "OPEN", "realizedProfit": None},
+        ])
+        self.assertIsNone(broker.realised_pnl_for("p1", timeout=0.0))
+        self.assertGreaterEqual(client.calls, 1)
+
+    def test_an_unlisted_position_stays_unknown(self):
+        broker, _ = self.make([
+            {"positionId": "p1", "positionStatus": "CLOSED", "realizedProfit": "10"},
+        ])
+        self.assertIsNone(broker.realised_pnl_for("missing", timeout=0.0))
+
+    def test_the_closed_total_sums_every_settled_result(self):
+        broker, _ = self.make([
+            {"positionId": "p1", "realizedProfit": "-504.50"},
+            {"positionId": "p2", "realizedProfit": "50.21"},
+            {"positionId": "p3", "realizedProfit": "0.00"},
+            {"positionId": "p4", "realizedProfit": None},  # unreadable: uncounted
+        ])
+        settled = broker.closed_realised_pnl()
+        self.assertIsNotNone(settled)
+        total, count = settled
+        self.assertAlmostEqual(total, -454.29, places=2)
+        self.assertEqual(count, 3)
+
+    def test_the_total_can_be_limited_to_the_current_day(self):
+        broker, _ = self.make([
+            {"positionId": "old", "realizedProfit": "100", "updatedTime": "2026-11-25T10:00:00.000Z"},
+            {"positionId": "new", "realizedProfit": "-40", "updatedTime": "2026-11-26T10:00:00.000Z"},
+        ])
+        since = datetime(2026, 11, 26, 0, 0, tzinfo=timezone.utc).timestamp()
+        total, count = broker.closed_realised_pnl(since_ts=since)
+        self.assertAlmostEqual(total, -40.0)
+        self.assertEqual(count, 1)
+
+    def test_an_unreadable_history_is_unknown_not_zero(self):
+        class Broken(RealisedFromExchangeTests.Client):
+            def closed_positions(self, symbol=None, **kwargs):
+                raise SharkError("exchange down")
+
+        broker = Broker(
+            Broken([]),
+            symbol="SOLINR",
+            rules=SOLINR,
+            fixed_quantity=1.0,
+            sleep=lambda _s: None,
+        )
+        self.assertIsNone(broker.closed_realised_pnl())
 
 
 class PaperBrokerTests(unittest.TestCase):

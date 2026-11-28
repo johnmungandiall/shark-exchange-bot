@@ -106,10 +106,12 @@ class Orchestrator:
         self._busy = False
         self._close_attempts = 0
         self._close_not_before = 0.0
-        self._wallet_before_entry: float | None = None
         self._started_at = self.clock()
         self._last_save = 0.0
         self._pending_restart = False
+        # whole minutes already reported while waiting for a scheduled start,
+        # so the log says it once a minute instead of on every tick
+        self._schedule_logged: int | None = None
         self._halted_reason: str | None = None
         self._mark_price: float | None = None
 
@@ -124,6 +126,7 @@ class Orchestrator:
         self.last_price: float | None = None
         self.last_price_at: float | None = None
         self._cached_position: dict[str, Any] | None = None
+        self._cached_position_obj: Position | None = None
 
         # The price grid, learned from the contract: a band narrower than one
         # step can never trigger, and that must be reported, never silent.
@@ -151,6 +154,9 @@ class Orchestrator:
         if self.state.ladders_rung is not None:
             self.guards.ladder.rung = self.state.ladders_rung
         self._apply_daily_reset()
+        # the saved counter can be stale or zero (a restart, a day boundary, a
+        # trade the Stop sweep closed) — the exchange's settled history wins
+        self._reconcile_realised()
 
         position = self.broker.open_position()
         believed_open = self.engine.side is not Side.NONE
@@ -267,7 +273,7 @@ class Orchestrator:
                 cycles += 1
                 if max_cycles is not None and cycles >= max_cycles:
                     break
-                self._sleep_interruptible(self.config.poll_interval_s)
+                self._wait_next_feed_tick()
             if self._stop_requested:
                 LOGGER.warning("stop requested — leaving the loop")
                 # The Stop flow: every open position is squared off ON THIS
@@ -332,6 +338,14 @@ class Orchestrator:
 
         if self.guards.outage.observe_tick(now):
             self._reconcile()
+
+        # Auto rounds: one trading stretch, then square off, rest, repeat.
+        # Checked BEFORE the strategy so a finished round can never open a new
+        # position on the same tick it is being closed.
+        round_action = self._round_step(price, now)
+        if round_action is not None:
+            self._save()
+            return CycleResult(tick=tick, decision=Decision.NONE, action=round_action)
 
         if self.guards.feed.observe(price, now):
             LOGGER.error("price-frozen watchdog fired — squaring off")
@@ -405,7 +419,6 @@ class Orchestrator:
                 if not self.broker.close("switching side"):
                     self.engine.reset()
                     return "close-failed"
-            self._wallet_before_entry = self.broker.available_balance()
             position = self.broker.open(side, price)
             self.state.believed_open_side = (
                 Side.CALL.value if side == "LONG" else Side.PUT.value
@@ -466,8 +479,15 @@ class Orchestrator:
         return f"closed ({reason})"
 
     def _record_result(self, position: Position, price: float | None, reason: str) -> None:
-        pnl = self._trade_pnl(position, price)
-        if pnl is not None:
+        pnl = self._settle_pnl(position, price)
+        if pnl is None:
+            LOGGER.error(
+                "the exchange has not settled the result of %s %s yet — realised P&L "
+                "keeps its last known value instead of a guessed one",
+                position.side,
+                position.position_id or "(no id)",
+            )
+        else:
             self.realised_pnl += pnl
             self.trades += 1
             self.state.realised_pnl = self.realised_pnl
@@ -475,15 +495,37 @@ class Orchestrator:
                 f"CLOSE {position.side} {position.quantity} ({reason}) "
                 f"pnl {_money(pnl)} — total {_money(self.realised_pnl)}"
             )
+        self._reconcile_realised()
         self._apply_daily_reset()
 
-    def _trade_pnl(self, position: Position, price: float | None) -> float | None:
-        """Realised PnL: wallet delta when available, else the price move."""
-        after = self.broker.available_balance()
-        if self._wallet_before_entry is not None and after is not None:
-            delta = after - self._wallet_before_entry
-            self._wallet_before_entry = None
-            return delta
+    def _settle_pnl(self, position: Position, price: float | None) -> float | None:
+        """One closed trade's result.
+
+        LIVE: the exchange's own ``realizedProfit`` for that position — the only
+        figure that is a realised result rather than an estimate.  PAPER: the
+        simulated fill's price move, which is exact for a paper account.
+        """
+        if self.live:
+            reader = getattr(self.broker, "realised_pnl_for", None)
+            if callable(reader):
+                # A short bounded wait, not an 8s block: the exchange settles the
+                # close quickly, and any figure still missing here is corrected by
+                # _reconcile_realised() on the next cycle.  A long synchronous
+                # poll here stalls the whole loop after every exit, which is
+                # exactly the delay that costs ticks (and money).
+                return reader(
+                    position.position_id, symbol=position.symbol, timeout=0.5
+                )
+            LOGGER.warning(
+                "this broker cannot report a settled result — the P&L for %s stays "
+                "unknown",
+                position.position_id or "(no id)",
+            )
+            return None
+        return self._price_move_pnl(position, price)
+
+    def _price_move_pnl(self, position: Position, price: float | None) -> float | None:
+        """PAPER result from the simulated fill, never used for a live trade."""
         mark = price if price is not None else self._last_mark
         if mark is None or not math.isfinite(mark) or mark <= 0:
             return None
@@ -492,12 +534,148 @@ class Orchestrator:
             return (mark - position.entry_price) / position.entry_price * notional
         return (position.entry_price - mark) / position.entry_price * notional
 
+    def _reconcile_realised(self) -> None:
+        """Replace the running tally with the exchange's own settled total.
+
+        A counter kept only in memory drifts: a restart zeroes it, a trade
+        closed by the Stop sweep never reaches it, and a day boundary cuts it.
+        Reading the exchange's closed-position history makes the dashboard show
+        what the account actually banked.  An unreadable history leaves the
+        current figure exactly as it is — unknown is never zero.
+        """
+        if not self.live:
+            return
+        reader = getattr(self.broker, "closed_realised_pnl", None)
+        if not callable(reader):
+            return
+        try:
+            settled = reader(since_ts=self._day_start_epoch())
+        except Exception as exc:  # noqa: BLE001 - reporting must never stop trading
+            LOGGER.warning("could not reconcile realised P&L with the exchange: %s", exc)
+            return
+        if settled is None:
+            return
+        total, count = settled
+        if abs(total - self.realised_pnl) > 0.01 or count != self.trades:
+            LOGGER.info(
+                "realised P&L taken from the exchange: %s over %d trade(s) "
+                "(the local tally said %s over %d)",
+                _money(total),
+                count,
+                _money(self.realised_pnl),
+                self.trades,
+            )
+        self.realised_pnl = total
+        self.trades = count
+        self.state.realised_pnl = total
+
+    def _day_start_epoch(self) -> float:
+        """Local midnight of the current trading day, in epoch seconds."""
+        start = datetime.fromtimestamp(self.clock()).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        return start.timestamp()
+
+    # -------------------------------------------------------------- rounds
+    def _money_in_hand(self, price: float) -> float | None:
+        """Realised + this open leg's unrealised result, in account money."""
+        position = self.broker.open_position()
+        if position is None:
+            return self.realised_pnl
+        unrealised = self._position_pnl(position, price)
+        if unrealised is None:
+            return None
+        return self.realised_pnl + unrealised
+
+    def _round_step(self, price: float, now: float) -> str | None:
+        """One step of the periodic start/stop.  ``None`` = keep trading.
+
+        The cycle is: trade a round -> the round's time or profit limit is hit
+        -> square off every position -> rest -> start the next round with a
+        fresh Base Line.  The profit limit is measured from the money in hand
+        at the round's own start, so an earlier round's loss can never make the
+        next round's target unreachable, and a banked profit can never be
+        counted twice.
+        """
+        rounds = self.guards.rounds
+        if not rounds.enabled:
+            return None
+
+        # Scheduled first start: nothing trades until the chosen clock time.
+        if rounds.waiting_to_start(now):
+            if self.engine.baseline is not None or self.engine.side is not Side.NONE:
+                self.engine.reset()
+            remaining = int(rounds.start_wait_remaining(now))
+            minutes_left = max(0, remaining // 60)
+            if self._schedule_logged != minutes_left:
+                self._schedule_logged = minutes_left
+                LOGGER.info(
+                    "auto rounds: waiting for the scheduled start at %s (%d min to go)",
+                    rounds.start_at,
+                    minutes_left,
+                )
+            return "round-scheduled-wait"
+
+        if rounds.in_rest(now):
+            # the line must not survive the rest: the next round starts clean
+            if self.engine.baseline is not None or self.engine.side is not Side.NONE:
+                self.engine.reset()
+            return "round-rest"
+
+        total = self._money_in_hand(price)
+        if rounds.started_at is None:
+            self.engine.reset()
+            rounds.begin(now, total)
+            LOGGER.info(
+                "auto round %d started (time limit %s, profit target %s)",
+                rounds.index,
+                f"{rounds.seconds:.0f}s" if rounds.time_limit_on else "off",
+                f"{rounds.profit:.2f}" if rounds.profit_limit_on else "off",
+            )
+            return "round-start"
+
+        reason = rounds.limit_reason(now, total)
+        if reason is None:
+            return None
+
+        LOGGER.warning(
+            "auto round %d ended — %s reached; squaring off every position",
+            rounds.index,
+            reason,
+        )
+        outcome = self._close_every_position(f"auto round — {reason}")
+        # The round may only end on a book that is READABLY flat: an unsettled
+        # close must not let the bot walk into a rest with a live leg open and
+        # its line forgotten.  Retry on the next tick instead.
+        if not self._stop_flow_flat():
+            LOGGER.error(
+                "auto round %d: square-off did not settle (%s) — retrying on the "
+                "next tick; the position stays tracked",
+                rounds.index,
+                outcome,
+            )
+            return "round-close-retry"
+        self.engine.reset()
+        rounds.finish(now, reason)
+        LOGGER.info(
+            "auto round %d closed (%s); pause %s, then round %d starts fresh",
+            rounds.index,
+            outcome,
+            f"{rounds.pause_seconds:.0f}s" if rounds.pause_seconds > 0 else "none",
+            rounds.index + 1,
+        )
+        return f"round-stop ({reason})"
+
     # -------------------------------------------------------------- guards
     def _adverse_stop_triggered(self, price: float) -> bool:
         guard = self.guards.adverse
         if not guard.enabled:
             return False
-        position = self.broker.open_position()
+        # The cached book, not a fresh API read: this runs before every
+        # engine decision, so a blocking HTTP round-trip here (measured
+        # 150-800ms) would push every entry/exit one cycle late.  The
+        # cache is refreshed on enter/close/reconcile.
+        position = self._cached_position_obj
         if position is None:
             return False
         pnl = self._position_pnl(position, price)
@@ -527,7 +705,11 @@ class Orchestrator:
         ladder = self.guards.ladder
         if not ladder.enabled:
             return False
-        position = self.broker.open_position()
+        # Cache, not API: this guard runs before every engine decision, and a
+        # synchronous positions() call (150-800ms) here is exactly what delayed
+        # every entry/exit to the next cycle.  The cached book is refreshed on
+        # enter/close/reconcile.
+        position = self._cached_position_obj
         unrealised = None if position is None else self._position_pnl(position, price)
         total = self.realised_pnl + (unrealised or 0.0)
         ladder.ensure_started(total)
@@ -636,8 +818,32 @@ class Orchestrator:
                 position.symbol,
             )
 
-    def describe(self) -> dict[str, Any]:
+    def _rounds_view(self, *, now: float, total: float | None) -> dict[str, Any]:
+        """The auto-round state for the dashboard (no side effects)."""
+        rounds = self.guards.rounds
+        gained = rounds.round_pnl(total)
+        waiting = rounds.waiting_to_start(now)
         return {
+            "enabled": rounds.enabled,
+            "mode": rounds.mode,
+            "seconds": rounds.seconds,
+            "profit": rounds.profit,
+            "pause_seconds": rounds.pause_seconds,
+            "start_at": rounds.start_at,
+            "scheduled": waiting,
+            "start_in_s": round(rounds.start_wait_remaining(now), 1) if waiting else None,
+            "index": rounds.index,
+            "trading": rounds.started_at is not None,
+            "time_left_s": (
+                None if rounds.time_left(now) is None else round(rounds.time_left(now) or 0.0, 1)
+            ),
+            "round_pnl": None if gained is None else round(gained, 2),
+            "resting": rounds.in_rest(now),
+            "rest_left_s": round(rounds.rest_remaining(now), 1),
+            "last_reason": rounds.last_reason,
+        }
+
+    def describe(self) -> dict[str, Any]:        return {
             "mode": "LIVE" if self.live else "PAPER",
             "symbol": self.config.symbol,
             "leverage": self.config.leverage,
@@ -790,6 +996,26 @@ class Orchestrator:
     def stop_requested(self) -> bool:
         return self._stop_requested
 
+    def _wait_next_feed_tick(self) -> None:
+        """Wait between cycles: a fresh tick (websocket) or the poll interval.
+
+        With the websocket feed, a new price can land several times within one
+        poll interval.  Waiting for that event (instead of sleeping the whole
+        interval) means a breakout or a base-line touch is acted on the moment
+        its tick arrives — never deferred to the next sample.
+        """
+        waiter = getattr(self.feed, "wait_for_new_tick", None)
+        if waiter is None:
+            self._sleep_interruptible(self.config.poll_interval_s)
+            return
+        deadline = time.monotonic() + max(0.05, self.config.poll_interval_s)
+        while not self._stop_requested:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            if waiter(min(remaining, 0.1)):
+                return
+
     def _sleep_interruptible(self, seconds: float) -> None:
         """Sleep between cycles, but wake the moment a stop is requested."""
         deadline = time.monotonic() + max(0.0, seconds)
@@ -801,6 +1027,7 @@ class Orchestrator:
 
     def _cache_position(self, position: Position | None) -> None:
         """Remember the last known position so the UI needs no broker call."""
+        self._cached_position_obj = position
         if position is None:
             self._cached_position = None
             return
@@ -866,6 +1093,7 @@ class Orchestrator:
                 "step": self.guards.ladder.step,
                 "pending_restart": self._pending_restart,
             },
+            "rounds": self._rounds_view(now=self.clock(), total=total),
             "guards": {
                 "price_frozen": self.guards.feed.fired,
                 "outage": self.guards.outage.in_outage,

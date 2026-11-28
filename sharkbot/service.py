@@ -21,7 +21,7 @@ from collections import deque
 from typing import Any, Callable
 
 from .config import BotConfig
-from .feed import PriceFeed
+from .feed import PriceFeed, SocketPriceFeed
 from .orchestrator import Orchestrator
 from .ordersettings import apply_to_config, order_settings_view, validate_order_updates
 from .laddersettings import (
@@ -29,10 +29,20 @@ from .laddersettings import (
     ladder_settings_view,
     validate_ladder_updates,
 )
+from .roundsettings import (
+    apply_to_config as apply_round_to_config,
+    round_settings_view,
+    validate_round_updates,
+)
 from .symbolsettings import (
     apply_to_config as apply_symbol_to_config,
     symbol_settings_view,
     validate_symbol_updates,
+)
+from .apisettings import (
+    apply_to_config as apply_api_to_config,
+    api_settings_view,
+    validate_api_updates,
 )
 from . import __version__
 from .state import StateStore
@@ -210,6 +220,26 @@ class BotService:
             except (ValueError, TypeError) as exc:
                 LOGGER.warning("saved symbol is unusable (%s) — keeping env default", exc)
 
+        if state.api_params:
+            try:
+                apply_api_to_config(
+                    self.config, validate_api_updates(state.api_params)
+                )
+                restored["api_settings"] = api_settings_view(self.config)
+            except (ValueError, TypeError) as exc:
+                LOGGER.warning(
+                    "saved API credentials are unusable (%s) — keeping env defaults", exc
+                )
+
+        if state.round_params:
+            try:
+                apply_round_to_config(
+                    self.config, validate_round_updates(state.round_params)
+                )
+                restored["round_settings"] = round_settings_view(self.config)
+            except (ValueError, TypeError) as exc:
+                LOGGER.warning("saved auto-round settings are unusable (%s) — keeping env defaults", exc)
+
         if state.engine_params:
             try:
                 self.config.engine = apply_tunables(
@@ -239,6 +269,12 @@ class BotService:
     def start(self, *, live: bool | None = None) -> dict[str, Any]:
         """Start the bot loop in a background thread."""
         want_live = self.config.live if live is None else bool(live)
+        if not self.config.api_key or not self.config.api_secret:
+            self.last_start_error = (
+                "API credentials are not configured — use the Config button in "
+                "the dashboard first"
+            )
+            return {"ok": False, "message": self.last_start_error}
         with self._lock:
             if self.running:
                 return {"ok": False, "message": "the bot is already running"}
@@ -275,9 +311,42 @@ class BotService:
                     LOGGER.warning(
                         "saved symbol is unusable — keeping env default"
                     )
+            saved_api = StateStore(self.config.state_file).load().api_params
+            if saved_api:
+                try:
+                    apply_api_to_config(
+                        self.config, validate_api_updates(saved_api)
+                    )
+                except (ValueError, TypeError):
+                    LOGGER.warning(
+                        "saved API credentials are unusable — keeping env defaults"
+                    )
+            saved_round = StateStore(self.config.state_file).load().round_params
+            if saved_round:
+                try:
+                    apply_round_to_config(
+                        self.config, validate_round_updates(saved_round)
+                    )
+                except (ValueError, TypeError):
+                    LOGGER.warning(
+                        "saved auto-round settings are unusable — keeping env defaults"
+                    )
             try:
                 client, broker = self._builder(want_live)
-                feed = PriceFeed(client, self.config.symbol, clock=self._clock)
+                if self.config.feed_transport == "websocket":
+                    try:
+                        import socketio  # noqa: F401 - only needed by SocketPriceFeed
+                    except ImportError as exc:
+                        LOGGER.warning(
+                            "websocket feed unavailable (%s) — falling back to REST polling",
+                            exc,
+                        )
+                        feed = PriceFeed(client, self.config.symbol, clock=self._clock)
+                    else:
+                        feed = SocketPriceFeed(self.config.symbol, clock=self._clock)
+                        feed.start()
+                else:
+                    feed = PriceFeed(client, self.config.symbol, clock=self._clock)
                 orchestrator = Orchestrator(
                     self.config,
                     client=client,
@@ -523,6 +592,59 @@ class BotService:
             "ladder_settings": values,
         }
 
+    def update_round_settings(self, updates: object) -> dict[str, Any]:
+        """Validate, apply to config/live rounds and persist auto-round settings.
+
+        The running guard is updated in place, so switching auto rounds on (or
+        changing a limit) takes effect from the next price tick — no restart.
+        """
+        try:
+            values = validate_round_updates(updates)
+        except (ValueError, TypeError) as exc:
+            return {"ok": False, "message": str(exc)}
+
+        apply_round_to_config(self.config, values)
+
+        orchestrator = self._orchestrator
+        if self.running and orchestrator is not None:
+            rounds = getattr(getattr(orchestrator, "guards", None), "rounds", None)
+            if rounds is not None:
+                was_enabled = rounds.enabled
+                was_start_at = rounds.start_at
+                rounds.enabled = values["enabled"]
+                rounds.mode = values["mode"]
+                rounds.seconds = values["seconds"]
+                rounds.profit = values["profit"]
+                rounds.pause_seconds = values["pause_seconds"]
+                rounds.start_at = values.get("start_at") or ""
+                if not values["enabled"]:
+                    # switching it off must leave the loop trading normally, not
+                    # stuck inside a rest that no longer has an owner
+                    rounds.started_at = None
+                    rounds.resting_until = None
+                elif not was_enabled or rounds.start_at != was_start_at:
+                    # re-armed, or the start time was edited: the schedule must
+                    # be able to gate again on a fresh line
+                    rounds.rearm_schedule()
+
+        store = StateStore(self.config.state_file)
+        state = store.load()
+        state.round_params = values
+        try:
+            store.save(state)
+        except OSError as exc:
+            return {"ok": False, "message": f"could not save the auto-round settings: {exc}"}
+        LOGGER.info("auto-round settings updated: %s", values)
+        return {
+            "ok": True,
+            "message": (
+                "applied — auto rounds use them from the next tick"
+                if self.running
+                else "saved — auto rounds use them from the next start"
+            ),
+            "round_settings": values,
+        }
+
     def update_symbol_settings(
         self, updates: object, *, from_import: bool = False
     ) -> dict[str, Any]:
@@ -593,6 +715,68 @@ class BotService:
             "ok": True,
             "message": f"saved — the next start trades {values['symbol']}",
             "symbol_settings": values,
+        }
+
+    def update_api_settings(self, updates: object) -> dict[str, Any]:
+        """Validate, apply to config and persist exchange API credentials.
+
+        A partial edit: blank/absent fields keep the current value, so saving a
+        new key never forces re-typing the secret.  The credentials bind when
+        the client is built (a start), so this is saved for the next start; the
+        live config is updated so a stop → start uses it at once.
+        """
+        try:
+            values = validate_api_updates(updates)
+        except (ValueError, TypeError) as exc:
+            return {"ok": False, "message": str(exc)}
+
+        apply_api_to_config(self.config, values)
+
+        store = StateStore(self.config.state_file)
+        state = store.load()
+        saved = dict(state.api_params or {})
+        saved.update(values)
+        state.api_params = saved
+        try:
+            store.save(state)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "message": f"could not save the API credentials: {exc}",
+            }
+        LOGGER.info("API credentials saved (next start)")
+        return {
+            "ok": True,
+            "message": "saved — the next start uses these credentials",
+            "api_settings": api_settings_view(self.config),
+        }
+
+    def clear_api_settings(self) -> dict[str, Any]:
+        """Remove the saved API credentials.
+
+        The bot then refuses to start until new credentials are added via the
+        Config button.  Nothing is logged; the secrets are simply dropped.
+        """
+        store = StateStore(self.config.state_file)
+        state = store.load()
+        state.api_params = None
+        try:
+            store.save(state)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "message": f"could not clear the API credentials: {exc}",
+            }
+        self.config.api_key = ""
+        self.config.api_secret = ""
+        LOGGER.info("API credentials cleared")
+        return {
+            "ok": True,
+            "message": (
+                "credentials cleared — the bot will refuse to start until new "
+                "ones are added via Config"
+            ),
+            "api_settings": api_settings_view(self.config),
         }
 
     def refresh_symbols(self) -> None:
@@ -726,6 +910,7 @@ class BotService:
                 "params": snap["params"],
                 "order_settings": snap["order_settings"],
                 "ladder_settings": snap["ladder_settings"],
+                "round_settings": snap["round_settings"],
                 "symbol_settings": snap["symbol_settings"],
             },
         }
@@ -752,6 +937,7 @@ class BotService:
             ("params", self.update_params),
             ("order_settings", self.update_order_settings),
             ("ladder_settings", self.update_ladder_settings),
+            ("round_settings", self.update_round_settings),
             ("symbol_settings", self.update_symbol_settings),
         ):
             if key not in source:
@@ -890,7 +1076,9 @@ class BotService:
                 "api_base": self.config.api_base,
             },
             "order_settings": order_settings_view(self.config),
+            "api_settings": api_settings_view(self.config),
             "ladder_settings": ladder_settings_view(self.config),
+            "round_settings": round_settings_view(self.config),
             "symbol_settings": symbol_settings_view(self.config),
             "service": {
                 "started_at": self.started_at,

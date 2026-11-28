@@ -102,8 +102,8 @@ class EngineParams:
     seed_ticks: int = 1
     entry_zone_pct: float = 0.01
     entry_zone_timeout_s: float = 5.0
-    entry_delay_s: float = 0.1
-    exit_delay_s: float = 0.1
+    entry_delay_s: float = 0.0
+    exit_delay_s: float = 0.0
     flip_on_opposite: bool = False
     side_mode: SideMode = SideMode.BOTH
 
@@ -330,13 +330,16 @@ class IndexCrossEngine:
             return Decision.NONE
 
         if _ge(price, above) and self._allows(Side.CALL):
-            if params.entry_delay_s <= 0 and self._inside_zone(Side.CALL, price, above, below):
+            if params.entry_delay_s <= 0:
+                # Immediate mode: open on the first crossing tick, even when the
+                # move overshoots the entry zone.  The zone gate only applies
+                # when a confirmation delay is configured.
                 return self._open(Side.CALL, price)
             self._arm(Side.CALL, now)
             return Decision.NONE
 
         if _le(price, below) and self._allows(Side.PUT):
-            if params.entry_delay_s <= 0 and self._inside_zone(Side.PUT, price, above, below):
+            if params.entry_delay_s <= 0:
                 return self._open(Side.PUT, price)
             self._arm(Side.PUT, now)
             return Decision.NONE
@@ -509,4 +512,6 @@ class IndexCrossEngine:
             "flat_suppressed": self.flat_suppressed,
             "last_price": self.last_price,
             "ticks": self.ticks,
+            "distinct": self.distinct,
+            "seed_ticks": self.params.seed_ticks,
         }

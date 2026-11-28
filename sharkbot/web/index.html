@@ -97,6 +97,30 @@
     box-shadow: 0 0 0 2px rgba(88, 166, 255, .18);
   }
   .ribbon input:disabled { opacity: .5; }
+  /* schedule timer — shown in the ribbon while auto rounds are on */
+  .ribbon .rtimer {
+    display: flex; align-items: center; gap: 12px;
+    padding-left: 12px; border-left: 1px solid var(--line);
+  }
+  .ribbon .rtimer[hidden] { display: none; }
+  .rtimer .rt-block { display: flex; flex-direction: column; gap: 2px; }
+  .rtimer .rt-label {
+    font-size: 10px; font-weight: 700; letter-spacing: .5px;
+    text-transform: uppercase; color: var(--muted); white-space: nowrap;
+  }
+  .rtimer .rt-value {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .rtimer .rt-state {
+    font-size: 11px; font-weight: 700; padding: 3px 9px;
+    border-radius: 999px; border: 1px solid var(--line);
+    color: var(--muted); white-space: nowrap;
+  }
+  .rtimer .rt-state.warm { color: var(--amber); border-color: #57430f; background: #3a2d0d; }
+  .rtimer .rt-state.run { color: var(--green); border-color: #1c4d2b; background: #0f2a18; }
+  .rtimer .rt-state.rest { color: var(--blue); border-color: #1b3a5c; background: #0d2233; }
   .ribbon button { padding: 6px 11px; font-size: 12px; }
   .danger-zone { margin-left: 12px; padding-left: 16px; border-left: 1px solid var(--line); }
   header.live-mode { border-bottom: 2px solid var(--red); background: #1e1214; }
@@ -574,6 +598,17 @@
        title="Quick order sizing — applied at once, no need to open Settings">
     <div class="rfields" id="ribbonInputs"></div>
     <button type="button" id="btnRibbonApply" class="primary">Apply</button>
+    <div class="rtimer" id="ribbonTimer" hidden>
+      <span class="rt-block">
+        <span class="rt-label" id="rtStartLabel">Start</span>
+        <span class="rt-value" id="rtStartValue">—</span>
+      </span>
+      <span class="rt-block">
+        <span class="rt-label" id="rtStopLabel">Stop</span>
+        <span class="rt-value" id="rtStopValue">—</span>
+      </span>
+      <span class="rt-state" id="rtState">—</span>
+    </div>
   </div>
   <span class="spacer"></span>
   <div class="modeToggle" id="modeToggle" role="group" aria-label="Trading mode">
@@ -586,6 +621,7 @@
   </div>
   <div class="btn-group">
     <button type="button" id="btnOpenSettings">Settings</button>
+    <button type="button" id="btnOpenConfig">Config</button>
   </div>
   <div class="danger-zone">
     <button type="button" id="btnClose" class="danger" disabled>Square off</button>
@@ -604,6 +640,37 @@
 
 <div id="warnBanner" class="banner err"
      style="margin:16px 20px 0;max-width:1500px;display:none"></div>
+
+<dialog id="apiConfigDialog" aria-labelledby="apiConfigTitle">
+  <div class="settings-head">
+    <h2 id="apiConfigTitle">Config</h2>
+    <span class="sub">Shark Exchange API credentials</span>
+    <span class="spacer"></span>
+    <button type="button" class="ghost" id="btnCloseApiConfigTop"
+            aria-label="Close config" title="Close (Esc)">&times;</button>
+  </div>
+  <div class="settings-body">
+    <div class="sgroup">
+      <h3>API key &amp; secret</h3>
+      <div id="apiCfgFields" class="fgrid"></div>
+      <p class="note" id="apiCfgNote">
+        These connect the bot to the exchange and are saved on this machine.
+        They bind when the bot starts. Leave a field blank to keep its current
+        value.
+      </p>
+      <div style="margin-top:8px;display:flex;gap:8px">
+        <button type="button" class="primary" id="btnSaveApiCfg">Save credentials</button>
+        <button type="button" class="danger" id="btnDeleteApiCfg"
+                style="display:none" title="Remove the saved credentials">Delete credentials</button>
+      </div>
+    </div>
+  </div>
+  <div class="settings-foot">
+    <span class="sstatus" id="apiCfgStatus" role="status" aria-live="polite"></span>
+    <span class="spacer"></span>
+    <button type="button" id="btnCloseApiConfig">Close</button>
+  </div>
+</dialog>
 
 <main>
   <section style="order:1">
@@ -679,17 +746,34 @@
     </section>
   </div>
 
-  <section style="order:7">
-    <h2>Guards &amp; settings</h2>
-    <div id="flags"></div>
-    <div class="grid" style="margin-top:12px">
-      <span class="k">Leverage</span><span class="v mono" id="cfgLeverage">—</span>
-      <span class="k">Margin mode</span><span class="v mono" id="cfgMarginMode">—</span>
-      <span class="k">Margin / trade</span><span class="v mono" id="cfgMargin">—</span>
-      <span class="k">Price step</span><span class="v mono" id="cfgTick">—</span>
-      <span class="k">Poll interval</span><span class="v mono" id="cfgPoll">—</span>
-    </div>
-  </section>
+  <div class="pair" style="order:7">
+    <section>
+      <h2>Auto rounds</h2>
+      <div class="grid">
+        <span class="k">State</span><span class="v" id="roundState">off</span>
+        <span class="k">Round</span><span class="v mono" id="roundIndex">—</span>
+        <span class="k">Time left</span><span class="v mono" id="roundTimeLeft">—</span>
+        <span class="k">This round</span><span class="v mono" id="roundPnl">—</span>
+        <span class="k">Limits</span><span class="v mono" id="roundTarget">—</span>
+      </div>
+      <p class="note" id="roundNote">
+        One round trades for the time or profit you set, then squares off, rests
+        and starts again.
+      </p>
+    </section>
+
+    <section>
+      <h2>Guards &amp; settings</h2>
+      <div id="flags"></div>
+      <div class="grid" style="margin-top:12px">
+        <span class="k">Leverage</span><span class="v mono" id="cfgLeverage">—</span>
+        <span class="k">Margin mode</span><span class="v mono" id="cfgMarginMode">—</span>
+        <span class="k">Margin / trade</span><span class="v mono" id="cfgMargin">—</span>
+        <span class="k">Price step</span><span class="v mono" id="cfgTick">—</span>
+        <span class="k">Poll interval</span><span class="v mono" id="cfgPoll">—</span>
+      </div>
+    </section>
+  </div>
 
 
 
@@ -757,6 +841,19 @@
     </div>
 
     <div class="sgroup">
+      <h3>API credentials</h3>
+      <div id="apiFields" class="fgrid"></div>
+      <p class="note" id="apiNote">
+        These connect the bot to the exchange and bind when the bot starts.
+        Saved credentials survive a restart. Leave a field blank to keep its
+        current value.
+      </p>
+      <div style="margin-top:8px">
+        <button type="button" class="primary" id="btnApplyApi">Save API credentials</button>
+      </div>
+    </div>
+
+    <div class="sgroup">
       <h3>Target ladder</h3>
       <div id="ladderFields" class="fgrid"></div>
       <p class="note" id="ladderNote">
@@ -765,6 +862,20 @@
         from the money in hand, so a losing cycle never leaves the next target
         far above the account.
       </p>
+    </div>
+
+    <div class="sgroup">
+      <h3>Auto rounds — periodic start / stop</h3>
+      <div id="roundFields" class="fgrid"></div>
+      <p class="note" id="roundHelp">
+        One round = one trading stretch. It ends when the time limit, the profit
+        target, or (mode “whichever comes first”) either one is reached.
+        Every position is then squared off, the bot rests for the pause, and the
+        next round starts with a fresh Base Line.
+      </p>
+      <div style="margin-top:8px">
+        <button type="button" class="primary" id="btnApplyRounds">Apply auto rounds</button>
+      </div>
     </div>
   </div>
 
@@ -812,6 +923,18 @@ function cls(value) {
   const n = Number(value);
   return n > 0 ? "pos" : n < 0 ? "neg" : "flat";
 }
+function fmtCountdown(seconds) {
+  if (seconds === null || seconds === undefined) return "—";
+  let s = Math.max(0, Math.floor(Number(seconds)));
+  const h = Math.floor(s / 3600);
+  s -= h * 3600;
+  const m = Math.floor(s / 60);
+  s -= m * 60;
+  const mm = String(m).padStart(h ? 2 : 1, "0");
+  const ss = String(s).padStart(2, "0");
+  return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
 function fmtUptime(seconds) {
   if (seconds === null || seconds === undefined) return "—";
   const s = Math.floor(Number(seconds));
@@ -929,9 +1052,13 @@ function render(data) {
   $("btnResetPnl").disabled = live || busy;
   $("btnOpenSettings").disabled = busy;
   renderParams(data);
+  renderApiSettings(data);
   renderOrderSettings(data);
   renderRibbon(data);
   renderLadderSettings(data);
+  renderRoundSettings(data);
+  renderRoundsCard(bot ? bot.rounds : null, data.round_settings || {});
+  renderRibbonTimer(data, bot);
   renderSymbolSettings(data);
   renderOrders(data);
 
@@ -1710,6 +1837,169 @@ function renderOrderSettings(data) {
   });
 }
 
+/* ------------------------------------------------------- api settings */
+const API_SPECS = [
+  { name: "api_key", label: "API key", kind: "password" },
+  { name: "api_secret", label: "API secret", kind: "password" },
+];
+let apiBuilt = false;
+const dirtyApi = new Set();
+
+function renderApiSettings(data) {
+  const values = data.api_settings || {};
+  const box = $("apiFields");
+  if (!box) return;
+  if (!apiBuilt && API_SPECS.length) {
+    box.innerHTML = API_SPECS.map((spec) =>
+      `<label class="pfield">` +
+      `<span class="plabel">${escapeHtml(spec.label)}</span>` +
+      `<input type="password" id="a_${spec.name}" autocomplete="new-password" ` +
+      `placeholder="${values.configured ? "saved — leave blank to keep" : "not set"}">` +
+      `</label>`
+    ).join("");
+    box.querySelectorAll("input").forEach((el) => {
+      el.addEventListener("input", () => dirtyApi.add(el.id.replace(/^a_/, "")));
+    });
+    apiBuilt = true;
+  }
+  API_SPECS.forEach((spec) => {
+    const el = $("a_" + spec.name);
+    if (!el) return;
+    if (!dirtyApi.has(spec.name)) {
+      el.value = "";
+      el.placeholder = values.configured ? "saved — leave blank to keep" : "not set";
+    }
+  });
+}
+
+function collectApi() {
+  const body = {};
+  for (const spec of API_SPECS) {
+    const el = $("a_" + spec.name);
+    if (el && dirtyApi.has(spec.name)) {
+      const raw = el.value.trim();
+      if (raw) body[spec.name] = raw;
+    }
+  }
+  return body;
+}
+
+function applyApi() {
+  if (busy) return;
+  const body = collectApi();
+  if (!Object.keys(body).length) {
+    showSettingsStatus("err", "Type a new API key or secret first.");
+    return;
+  }
+  showSettingsStatus("", "Saving API credentials…");
+  act("api-settings", body, () => {
+    dirtyApi.clear();
+    showSettingsStatus("ok", "Saved — the next start uses these credentials.");
+  });
+}
+
+$("btnApplyApi").addEventListener("click", applyApi);
+
+/* ------------------------------------------------------- config dialog */
+const API_CFG_SPECS = [
+  { name: "api_key", label: "API key", kind: "password",
+    help: "Your Shark Exchange API key." },
+  { name: "api_secret", label: "API secret", kind: "password",
+    help: "Your Shark Exchange API secret." },
+];
+let apiCfgBuilt = false;
+const dirtyApiCfg = new Set();
+
+function showApiCfgStatus(kind, text) {
+  const el = $("apiCfgStatus");
+  if (!el) return;
+  el.className = "sstatus" + (kind ? " " + kind : "");
+  el.textContent = text || "";
+}
+
+function renderApiCfg() {
+  const values = (currentState && currentState.api_settings) || {};
+  const box = $("apiCfgFields");
+  if (!box) return;
+  if (!apiCfgBuilt && API_CFG_SPECS.length) {
+    box.innerHTML = API_CFG_SPECS.map((spec) =>
+      `<label class="pfield">` +
+      `<span class="plabel">${escapeHtml(spec.label)}</span>` +
+      `<input type="password" id="ac_${spec.name}" autocomplete="new-password" ` +
+      `placeholder="${values.configured ? "saved — leave blank to keep" : "not set"}">` +
+      `<span class="phelp">${escapeHtml(spec.help)}</span>` +
+      `</label>`
+    ).join("");
+    box.querySelectorAll("input").forEach((el) => {
+      el.addEventListener("input", () => dirtyApiCfg.add(el.id.replace(/^ac_/, "")));
+    });
+    apiCfgBuilt = true;
+  }
+  API_CFG_SPECS.forEach((spec) => {
+    const el = $("ac_" + spec.name);
+    if (!el) return;
+    if (!dirtyApiCfg.has(spec.name)) {
+      el.value = "";
+      el.placeholder = values.configured ? "saved — leave blank to keep" : "not set";
+    }
+  });
+  const delBtn = $("btnDeleteApiCfg");
+  if (delBtn) delBtn.style.display = values.configured ? "" : "none";
+}
+
+function openApiConfig() {
+  const dialog = $("apiConfigDialog");
+  if (!dialog) return;
+  showApiCfgStatus("", "");
+  renderApiCfg();
+  if (!dialog.open) dialog.showModal();
+}
+
+function saveApiCfg() {
+  if (busy) return;
+  const body = {};
+  for (const spec of API_CFG_SPECS) {
+    const el = $("ac_" + spec.name);
+    const raw = el ? el.value.trim() : "";
+    if (raw) body[spec.name] = raw;
+  }
+  if (!Object.keys(body).length) {
+    showApiCfgStatus("err", "Type a new API key or secret first.");
+    return;
+  }
+  showApiCfgStatus("", "Saving credentials…");
+  act("api-settings", body, () => {
+    dirtyApiCfg.clear();
+    renderApiCfg();
+    showApiCfgStatus("ok", "Saved — the next start uses these credentials.");
+  });
+}
+
+function deleteApiCfg() {
+  if (busy) return;
+  const values = (currentState && currentState.api_settings) || {};
+  if (!values.configured) {
+    showApiCfgStatus("err", "No credentials to delete.");
+    return;
+  }
+  showApiCfgStatus("", "Deleting credentials…");
+  act("clear-api-settings", {}, () => {
+    dirtyApiCfg.clear();
+    renderApiCfg();
+    showApiCfgStatus(
+      "ok",
+      "Deleted — the bot will refuse to start until new credentials are added."
+    );
+  });
+}
+
+$("btnOpenConfig").addEventListener("click", openApiConfig);
+$("btnCloseApiConfig").addEventListener("click", () => $("apiConfigDialog").close());
+$("btnCloseApiConfigTop").addEventListener("click", () => $("apiConfigDialog").close());
+$("apiConfigDialog").addEventListener("close", () => showApiCfgStatus("", ""));
+$("btnSaveApiCfg").addEventListener("click", saveApiCfg);
+$("btnDeleteApiCfg").addEventListener("click", deleteApiCfg);
+
 /* ------------------------------------------- quick order inputs (top ribbon)
    Leverage, margin per trade and fixed quantity are the three numbers that
 get typed most often, so they also live in the header: edit and press Apply
@@ -1898,6 +2188,308 @@ function collectLadder() {
   }
   return { body };
 }
+
+/* -------------------------------------------------------- auto rounds */
+/* One round trades for a set time, a set profit, or whichever comes first;
+   then every position is squared off, the bot rests, and the next round
+   starts with a fresh Base Line.  Times are entered in MINUTES because that
+   is what an operator actually measures a round in. */
+const ROUND_SPECS = [
+  { name: "enabled", label: "Auto rounds", kind: "select",
+    options: [["true", "ON"], ["false", "OFF"]],
+    help: "ON = repeat: trade a round, stop, rest, start again." },
+  { name: "mode", label: "Round ends on", kind: "select",
+    options: [["either", "Time or profit (first one)"], ["time", "Time only"], ["profit", "Profit only"]],
+    help: "Which limit ends a round." },
+  { name: "seconds", label: "Round time", unit: "minutes", kind: "number",
+    min: 0, max: 10080, step: 1,
+    help: "How long one round may trade. 0 = no time limit." },
+  { name: "profit", label: "Round profit", unit: "INR", kind: "number",
+    min: 0, max: 1e9, step: 1,
+    help: "Profit this round must earn to end it. 0 = no profit limit." },
+  { name: "pause_seconds", label: "Rest between rounds", unit: "minutes", kind: "number",
+    min: 0, max: 10080, step: 1,
+    help: "Time to stay flat before the next round starts." },
+  { name: "start_at", label: "First start at", unit: "HH:MM", kind: "time",
+    help: "The very first round waits until this clock time. Empty = start now. " +
+          "A time already passed today starts immediately; later rounds are " +
+          "chained by the rest above, not by this time." },
+];
+let roundsBuilt = false;
+const dirtyRounds = new Set();
+
+/* The main-page card.  It is drawn from the LIVE bot state when the bot is
+   running, and from the saved settings when it is stopped — so the operator
+   can always see what a round is set to do, before pressing Start. */
+function renderRoundsCard(live, saved) {
+  const rounds = live || {};
+  const settings = saved || {};
+  const enabled = live ? !!rounds.enabled : !!settings.enabled;
+  const mode = String((live ? rounds.mode : settings.mode) || "either").toLowerCase();
+  const seconds = Number(live ? rounds.seconds : settings.seconds) || 0;
+  const profit = Number(live ? rounds.profit : settings.profit) || 0;
+  const pause = Number(live ? rounds.pause_seconds : settings.pause_seconds) || 0;
+  const startAt = String((live ? rounds.start_at : settings.start_at) || "");
+
+  let state = "off";
+  if (enabled) {
+    if (!live) {
+      state = startAt
+        ? "saved — first round waits for " + startAt.slice(0, 5)
+        : "saved — starts with the bot";
+    } else if (rounds.scheduled) {
+      state = "waiting for " + startAt.slice(0, 5) + " (" + fmtCountdown(rounds.start_in_s) + ")";
+    } else if (rounds.resting) state = "resting " + fmtCountdown(rounds.rest_left_s);
+    else if (rounds.trading) state = "trading";
+    else state = "starting…";
+  }
+  setText("roundState", state);
+  setText("roundIndex", live && enabled && rounds.index ? "#" + rounds.index : "—");
+  setText(
+    "roundTimeLeft",
+    !enabled || mode === "profit" || seconds <= 0
+      ? "no time limit"
+      : live && rounds.time_left_s !== null && rounds.time_left_s !== undefined
+        ? fmtCountdown(rounds.time_left_s)
+        : fmtCountdown(seconds) + " per round"
+  );
+  const thisRound = live ? rounds.round_pnl : null;
+  setText(
+    "roundPnl",
+    thisRound === null || thisRound === undefined
+      ? (enabled ? "—" : "—")
+      : fmtMoney(thisRound, true) + " this round",
+    thisRound === null || thisRound === undefined ? "flat" : cls(thisRound)
+  );
+
+  const limits = [];
+  if (seconds > 0 && mode !== "profit") limits.push(fmtCountdown(seconds));
+  if (profit > 0 && mode !== "time") limits.push(fmtMoney(profit, false) + " profit");
+  setText("roundTarget", enabled ? (limits.join(" or ") || "—") : "—");
+
+  if (!enabled) {
+    setText(
+      "roundNote",
+      "Auto rounds are off — the bot trades continuously once started."
+    );
+    return;
+  }
+  const pauseText = pause > 0
+    ? `The bot rests ${fmtCountdown(pause)} between rounds.`
+    : "The next round starts immediately.";
+  if (live && rounds.scheduled) {
+    setText(
+      "roundNote",
+      `Waiting for the first round to start at ${startAt.slice(0, 5)}. ` +
+      "Nothing trades until then; the schedule applies to the first round only."
+    );
+  } else if (live && rounds.last_reason) {
+    setText("roundNote", `Last round ended: ${rounds.last_reason}. ${pauseText}`);
+  } else {
+    setText(
+      "roundNote",
+      (startAt ? `The first round starts at ${startAt.slice(0, 5)}. ` : "") +
+      "A round ends on the limit above, squares off every position, then repeats. " +
+      pauseText
+    );
+  }
+}
+
+function renderRibbonTimer(data, bot) {
+  const box = $("ribbonTimer");
+  if (!box) return;
+  const saved = data.round_settings || {};
+  const live = bot && bot.rounds ? bot.rounds : null;
+  const enabled = live ? !!live.enabled : !!saved.enabled;
+  if (!enabled) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+
+  const mode = String((live ? live.mode : saved.mode) || "either").toLowerCase();
+  const seconds = Number(live ? live.seconds : saved.seconds) || 0;
+  const profit = Number(live ? live.profit : saved.profit) || 0;
+  const startAt = String((live ? live.start_at : saved.start_at) || "").slice(0, 5);
+  const timeOn = seconds > 0 && mode !== "profit";
+  const profitOn = profit > 0 && mode !== "time";
+
+  /* ---- when the next trading stretch begins (the "start" countdown) ---- */
+  let startLabel = "Start";
+  let startValue = "—";
+  if (!live) {
+    startLabel = startAt ? "Start at" : "Start";
+    startValue = startAt || "on bot start";
+  } else if (live.scheduled) {
+    startLabel = startAt ? "Start at " + startAt : "Start";
+    startValue = "in " + fmtCountdown(live.start_in_s);
+  } else if (live.resting) {
+    startLabel = "Rest";
+    startValue = "in " + fmtCountdown(live.rest_left_s);
+  } else if (live.trading) {
+    startValue = "trading now";
+  } else {
+    startValue = "…";
+  }
+  setText("rtStartLabel", startLabel);
+  setText("rtStartValue", startValue);
+
+  /* ---- when this round stops (the "stop" countdown) ---- */
+  let stopLabel = "Stop";
+  let stopValue = "—";
+  if (!timeOn) {
+    stopValue = profitOn ? "at " + fmtMoney(profit, false) + " profit" : "no limit";
+  } else if (live && live.trading && live.time_left_s !== null && live.time_left_s !== undefined) {
+    stopValue = "in " + fmtCountdown(live.time_left_s);
+    if (profitOn) stopValue += " · +" + fmtMoney(profit, false);
+  } else {
+    stopValue = fmtCountdown(seconds) + " / round";
+    if (profitOn) stopValue += " · +" + fmtMoney(profit, false);
+  }
+  setText("rtStopLabel", stopLabel);
+  setText("rtStopValue", stopValue);
+
+  /* ---- warmup: waiting, line forming, arming, in a trade, watching ---- */
+  let state = "warmup";
+  let tone = "warm";
+  if (!live) {
+    state = "saved";
+    tone = "";
+  } else if (live.scheduled) {
+    state = "warmup";
+    tone = "warm";
+  } else if (live.resting) {
+    state = "resting";
+    tone = "rest";
+  } else {
+    const eng = bot.engine || {};
+    if (eng.baseline === null || eng.baseline === undefined) {
+      const distinct = Math.max(0, Number(eng.distinct) || 0);
+      const need = Math.max(1, Number(eng.seed_ticks) || 1);
+      state = "warming up " + Math.min(distinct, need) + "/" + need;
+      tone = "warm";
+    } else if (eng.pending_entry) {
+      state = "arming " + String(eng.pending_entry).toUpperCase();
+      tone = "warm";
+    } else if (eng.side && eng.side !== "none") {
+      state = "in trade";
+      tone = "run";
+    } else {
+      state = "watching";
+      tone = "run";
+    }
+  }
+  const chip = $("rtState");
+  if (chip) {
+    chip.textContent = state;
+    chip.className = "rt-state" + (tone ? " " + tone : "");
+  }
+  box.title = startAt
+    ? "Auto rounds — the first round waits for " + startAt + ", then repeats."
+    : "Auto rounds — periodic start and stop.";
+}
+
+function renderRoundSettings(data) {
+  const values = data.round_settings || {};
+  const box = $("roundFields");
+  if (!box) return;
+  if (!roundsBuilt && ROUND_SPECS.length) {
+    box.innerHTML = ROUND_SPECS.map((spec) => {
+      let control;
+      if (spec.kind === "select") {
+        control = `<select id="rd_${spec.name}">` +
+          spec.options.map(([value, text]) =>
+            `<option value="${escapeHtml(value)}">${escapeHtml(text)}</option>`
+          ).join("") + `</select>`;
+      } else if (spec.kind === "time") {
+        control = `<input type="time" id="rd_${spec.name}" autocomplete="off">`;
+      } else {
+        control = `<input type="number" id="rd_${spec.name}" ` +
+          `step="${spec.step}" min="${spec.min}" max="${spec.max}" ` +
+          `inputmode="decimal" autocomplete="off">`;
+      }
+      return `<label class="pfield">` +
+        `<span class="plabel">${escapeHtml(spec.label)} ` +
+          `<em>${escapeHtml(spec.unit ? "(" + spec.unit + ")" : "")}</em></span>` +
+        control +
+        `<span class="phelp">${escapeHtml(spec.help)}</span>` +
+        `</label>`;
+    }).join("");
+    box.querySelectorAll("select, input").forEach((el) => {
+      el.addEventListener(el.tagName === "SELECT" ? "change" : "input", () =>
+        dirtyRounds.add(el.id.replace(/^rd_/, ""))
+      );
+    });
+    roundsBuilt = true;
+  }
+  ROUND_SPECS.forEach((spec) => {
+    const el = $("rd_" + spec.name);
+    if (!el) return;
+    if (document.activeElement === el || dirtyRounds.has(spec.name)) return;
+    const value = values[spec.name];
+    if (spec.kind === "select") {
+      el.value = String(value === undefined || value === null ? "" : value).toLowerCase();
+    } else if (spec.kind === "time") {
+      // "HH:MM:SS" stored, "HH:MM" shown by the browser's time input
+      el.value = String(value || "").slice(0, 5);
+    } else if (spec.name === "seconds" || spec.name === "pause_seconds") {
+      // stored in seconds, shown in minutes
+      const secs = Number(value);
+      el.value = Number.isFinite(secs) ? Math.round((secs / 60) * 100) / 100 : 0;
+    } else {
+      el.value = (value === null || value === undefined) ? 0 : value;
+    }
+  });
+}
+
+function collectRounds() {
+  const body = {};
+  for (const spec of ROUND_SPECS) {
+    const el = $("rd_" + spec.name);
+    if (!el) return { error: spec.label };
+    if (spec.kind === "select") { body[spec.name] = el.value; continue; }
+    if (spec.kind === "time") { body[spec.name] = el.value.trim(); continue; }
+    const raw = el.value.trim();
+    const minutes = raw === "" ? 0 : Number(raw);
+    if (!Number.isFinite(minutes) || minutes < 0) return { error: spec.label };
+    body[spec.name] = spec.name === "profit" ? minutes : Math.round(minutes * 60);
+  }
+  return { body };
+}
+
+function applyRounds() {
+  if (busy) return;
+  const collected = collectRounds();
+  if (collected.error) {
+    showSettingsStatus("err", "Please fill in " + collected.error + ".");
+    return;
+  }
+  const body = collected.body;
+  const summary = body.enabled === "true"
+    ? (body.start_at
+        ? "Auto rounds ON — the first round starts at " + body.start_at + ". "
+        : "Auto rounds ON — the first round starts immediately. ") +
+      "A round ends after " +
+      [
+        body.mode !== "profit" && body.seconds > 0
+          ? fmtCountdown(body.seconds) + " of trading"
+          : null,
+        body.mode !== "time" && body.profit > 0
+          ? fmtMoney(body.profit, false) + " of profit"
+          : null,
+      ].filter(Boolean).join(" or ") +
+      "; then every position is squared off and the bot rests " +
+      fmtCountdown(body.pause_seconds) + " before the next round."
+    : "Auto rounds OFF — the bot trades continuously.";
+  showSettingsStatus("", "Applying auto rounds…");
+  act("round-settings", body, () => {
+    dirtyRounds.clear();
+    showSettingsStatus("ok", summary);
+  });
+}
+
+const roundBtn = $("btnApplyRounds");
+if (roundBtn) roundBtn.addEventListener("click", applyRounds);
 
 /* ------------------------------------------------------- symbol settings */
 /* The pair is chosen by SELECTING from the contract list — nothing is typed.

@@ -498,6 +498,24 @@ class SharkClient:
         data = self.get(f"/v1/positions/{status.upper()}", params)
         return _as_list(data)
 
+    def closed_positions(
+        self,
+        symbol: str | None = None,
+        *,
+        page_size: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Positions the exchange has already settled, newest first.
+
+        This is the only place a *realised* result exists: an OPEN record has
+        ``realizedProfit: null``, a CLOSED one carries the number the exchange
+        actually booked.  Trading off anything else (a balance delta, a price
+        move) is a guess, which is exactly what produced wrong P&L.
+        """
+        params: dict[str, Any] = {"sortOrder": "desc", "pageSize": str(page_size)}
+        if symbol:
+            params["symbol"] = symbol
+        return _as_list(self.get("/v1/positions/CLOSED", params))
+
     def open_orders(self, symbol: str | None = None) -> list[dict[str, Any]]:
         params: dict[str, Any] = {"sortOrder": "desc", "pageSize": "100"}
         if symbol:

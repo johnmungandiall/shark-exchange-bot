@@ -93,6 +93,8 @@ class BotConfig:
     feed_giveup_s: float = 15.0
     price_freeze_s: float = 60.0
     request_timeout_s: float = 15.0
+    feed_transport: str = "websocket"  # "websocket" | "rest"
+    feed_url: str = "https://fawss.sharkexchange.in/"
 
     # --- strategy -----------------------------------------------------
     # The Index Cross playbook was written for an index with fractional
@@ -116,17 +118,29 @@ class BotConfig:
     ladder_max_gap: float = 400.0
     ladder_seed_ticks: int = 3
 
+    # --- auto rounds (periodic start / stop) --------------------------
+    # One round = one trading stretch.  It ends when the time limit or the
+    # profit target is reached (mode "either" = whichever comes first), the
+    # book is squared off, the bot rests, and the next round starts with a
+    # fresh Base Line.
+    rounds_enabled: bool = False
+    round_limit_mode: str = "either"  # "either" | "time" | "profit"
+    round_seconds: float = 0.0
+    round_profit_inr: float = 0.0
+    round_pause_seconds: float = 0.0
+    round_start_at: str = ""  # "HH:MM" the FIRST round waits for; "" = now
+
     # --- operating mode ----------------------------------------------
     live: bool = False
     trading_window: tuple[str, str] | None = None  # e.g. ("09:15:00", "15:30:00")
     state_file: Path = PROJECT_ROOT / "state" / "bot-state.json"
     log_file: Path = PROJECT_ROOT / "state" / "bot.log"
 
-    def validate(self) -> None:
-        if not self.api_key or not self.api_secret:
+    def validate(self, *, require_credentials: bool = True) -> None:
+        if require_credentials and (not self.api_key or not self.api_secret):
             raise ConfigError(
-                "API_KEY and SECRET_KEY are empty — fill them in .env "
-                "(see .env.example)"
+                "API credentials are not configured — open the dashboard, use the "
+                "Config button to add your Shark Exchange API key and secret"
             )
         if self.leverage < 1 or self.leverage > 100:
             raise ConfigError(f"leverage must be between 1 and 100, got {self.leverage}")
@@ -143,10 +157,31 @@ class BotConfig:
                 "POLL_INTERVAL_S below 0.5 s would break the 60 requests/minute "
                 "public endpoint limit"
             )
+        if self.feed_transport not in {"websocket", "rest"}:
+            raise ConfigError(
+                f"FEED_TRANSPORT must be websocket or rest, got {self.feed_transport!r}"
+            )
         if self.feed_gap_s <= 0 or self.feed_giveup_s <= 0:
             raise ConfigError("feed gap / give-up windows must be > 0")
         if self.ladder_enabled and self.ladder_step <= 0:
             raise ConfigError("LADDER_STEP must be > 0 when the ladder is enabled")
+        mode = str(self.round_limit_mode).lower()
+        if mode not in {"either", "time", "profit"}:
+            raise ConfigError(
+                f"AUTO_ROUNDS_MODE must be either/time/profit, got {self.round_limit_mode!r}"
+            )
+        if self.rounds_enabled:
+            if mode == "time" and self.round_seconds <= 0:
+                raise ConfigError("AUTO_ROUNDS_SECONDS must be > 0 for a time-limited round")
+            if mode == "profit" and self.round_profit_inr <= 0:
+                raise ConfigError(
+                    "AUTO_ROUNDS_PROFIT_INR must be > 0 for a profit-limited round"
+                )
+            if mode == "either" and self.round_seconds <= 0 and self.round_profit_inr <= 0:
+                raise ConfigError(
+                    "set AUTO_ROUNDS_SECONDS and/or AUTO_ROUNDS_PROFIT_INR when auto "
+                    "rounds are on"
+                )
         self.engine.validate()
         if self.trading_window is not None:
             start, end = self.trading_window
@@ -198,7 +233,12 @@ def _api_base(env: dict[str, str]) -> str:
     return DEFAULT_API_BASE
 
 
-def load_config(env_file: Path | None = None, live_override: bool | None = None) -> BotConfig:
+def load_config(
+    env_file: Path | None = None,
+    live_override: bool | None = None,
+    *,
+    require_credentials: bool = True,
+) -> BotConfig:
     """Build the config from ``.env`` + the process environment."""
     file_values = _load_dotenv(env_file or (PROJECT_ROOT / ".env"))
     env: dict[str, str] = {**file_values, **{k: v for k, v in os.environ.items() if v}}
@@ -212,10 +252,10 @@ def load_config(env_file: Path | None = None, live_override: bool | None = None)
         entry_zone_pct=_as_float(env, "INDEX_CROSS_ENTRY_ZONE_PCT", 0.1),
         entry_zone_timeout_s=_as_float(env, "INDEX_CROSS_ENTRY_ZONE_TIMEOUT_SECONDS", 5.0),
         entry_delay_s=_as_float(env, "STRATEGY_DELAY_ICX_ENTRY_MS", 100.0) / 1000.0
-        if _as_bool(env, "STRATEGY_DELAY_ICX_ENTRY_ENABLED", True)
+        if _as_bool(env, "STRATEGY_DELAY_ICX_ENTRY_ENABLED", False)
         else 0.0,
         exit_delay_s=_as_float(env, "STRATEGY_DELAY_ICX_EXIT_MS", 100.0) / 1000.0
-        if _as_bool(env, "STRATEGY_DELAY_ICX_EXIT_ENABLED", True)
+        if _as_bool(env, "STRATEGY_DELAY_ICX_EXIT_ENABLED", False)
         else 0.0,
         flip_on_opposite=_as_bool(env, "INDEX_CROSS_FLIP_ON_OPPOSITE_ENABLED", False),
         side_mode=SideMode.parse(env.get("INDEX_CROSS_SIDE_MODE", "both")),
@@ -223,8 +263,8 @@ def load_config(env_file: Path | None = None, live_override: bool | None = None)
 
     fixed_qty_raw = env.get("FIXED_QUANTITY", "").strip()
     config = BotConfig(
-        api_key=(env.get("API_KEY") or "").strip(),
-        api_secret=(env.get("SECRET_KEY") or env.get("API_SECRET") or "").strip(),
+        api_key="",
+        api_secret="",
         api_base=_api_base(env),
         symbol=(env.get("SYMBOL") or "XAUINR").strip().upper(),
         margin_asset=(env.get("MARGIN_ASSET") or "INR").strip().upper(),
@@ -239,6 +279,8 @@ def load_config(env_file: Path | None = None, live_override: bool | None = None)
         feed_giveup_s=_as_float(env, "FEED_GIVEUP_S", 15.0),
         price_freeze_s=_as_float(env, "PRICE_FREEZE_S", 60.0),
         request_timeout_s=_as_float(env, "REQUEST_TIMEOUT_S", 15.0),
+        feed_transport=(env.get("FEED_TRANSPORT") or "websocket").strip().lower(),
+        feed_url=(env.get("FEED_URL") or "https://fawss.sharkexchange.in/").strip(),
         engine=engine,
         adverse_stop_enabled=_as_bool(env, "ADVERSE_STOP_ENABLED", False),
         adverse_stop_pct=_as_float(env, "ADVERSE_STOP_PCT", 10.0),
@@ -249,8 +291,33 @@ def load_config(env_file: Path | None = None, live_override: bool | None = None)
         ),
         ladder_max_gap=_as_float(env, "INDEX_CROSS_TARGET_LADDER_MAX_GAP", 400.0),
         ladder_seed_ticks=_as_int(env, "INDEX_CROSS_TARGET_LADDER_SEED_TICKS", 3),
+        rounds_enabled=_as_bool(env, "AUTO_ROUNDS_ENABLED", False),
+        round_limit_mode=(env.get("AUTO_ROUNDS_MODE") or "either").strip().lower(),
+        round_seconds=_as_float(env, "AUTO_ROUNDS_SECONDS", 0.0),
+        round_profit_inr=_as_float(env, "AUTO_ROUNDS_PROFIT_INR", 0.0),
+        round_pause_seconds=_as_float(env, "AUTO_ROUNDS_PAUSE_SECONDS", 0.0),
+        round_start_at=(env.get("AUTO_ROUNDS_START_AT") or "").strip(),
         live=bool(live_override) if live_override is not None else _as_bool(env, "LIVE", False),
         trading_window=_parse_window(env.get("TRADING_WINDOW")),
     )
-    config.validate()
+    # API credentials come ONLY from the dashboard's Config button (saved state),
+    # never from the environment — so a deleted .env cannot silently swap in old
+    # keys.  Unsaved => empty => non-UI commands refuse with a clear message.
+    saved_credentials = _saved_api_credentials(config.state_file)
+    if saved_credentials.get("api_key"):
+        config.api_key = saved_credentials["api_key"]
+    if saved_credentials.get("api_secret"):
+        config.api_secret = saved_credentials["api_secret"]
+
+    config.validate(require_credentials=require_credentials)
     return config
+
+
+def _saved_api_credentials(state_file: Path) -> dict[str, str]:
+    """The credentials saved via the dashboard's Config button, if any."""
+    try:
+        from .state import StateStore
+        state = StateStore(state_file).load()
+    except Exception:  # noqa: BLE001 - a broken state file means "not saved"
+        return {}
+    return dict(state.api_params or {})

@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass, field
+from datetime import datetime
 
 LOGGER = logging.getLogger("sharkbot.guards")
 
@@ -23,6 +24,27 @@ def _readable(value: object) -> bool:
     except (TypeError, ValueError):
         return False
     return math.isfinite(number)
+
+
+def clock_seconds(text: str | None) -> float | None:
+    """``"HH:MM"`` / ``"HH:MM:SS"`` as seconds past midnight; ``None`` if unset."""
+    if not isinstance(text, str):
+        return None
+    raw = text.strip()
+    if not raw or raw.lower() in {"off", "none"}:
+        return None
+    parts = raw.split(":")
+    if len(parts) not in {2, 3}:
+        return None
+    try:
+        numbers = [int(part) for part in parts]
+    except ValueError:
+        return None
+    hours, minutes = numbers[0], numbers[1]
+    seconds = numbers[2] if len(numbers) == 3 else 0
+    if not (0 <= hours < 24 and 0 <= minutes < 60 and 0 <= seconds < 60):
+        return None
+    return hours * 3600 + minutes * 60 + seconds
 
 
 @dataclass
@@ -328,6 +350,141 @@ class TradingWindow:
 
 
 @dataclass
+class AutoRounds:
+    """Periodic start/stop: trade one round, stop, rest, start the next.
+
+    A round is one trading stretch.  It ends when the operator's limit is hit —
+    ``seconds`` of trading time, ``profit`` of money-in-hand gained during the
+    round, or (mode ``either``) whichever comes first.  Ending a round closes
+    every position and rests for ``pause_seconds``; the next round then begins
+    with a fresh Base Line, so a stale line never leaks across rounds.
+
+    Nothing here touches the feed or the broker: the orchestrator asks the
+    question and acts on the answer, exactly like the other guards.
+    """
+
+    enabled: bool = False
+    mode: str = "either"  # "either" | "time" | "profit"
+    seconds: float = 0.0
+    profit: float = 0.0
+    pause_seconds: float = 0.0
+    # Wall-clock time ("HH:MM") the VERY FIRST round waits for.  Later rounds
+    # are chained by the pause only, so this is a start gate, not a recurring
+    # daily timer.
+    start_at: str = ""
+
+    index: int = 0
+    started_at: float | None = None
+    start_total: float = 0.0
+    resting_until: float | None = None
+    last_reason: str | None = None
+    _schedule_done: bool = False
+
+    @property
+    def time_limit_on(self) -> bool:
+        return self.enabled and self.mode in {"time", "either"} and self.seconds > 0
+
+    @property
+    def profit_limit_on(self) -> bool:
+        return self.enabled and self.mode in {"profit", "either"} and self.profit > 0
+
+    def in_rest(self, now: float) -> bool:
+        if self.resting_until is None or not math.isfinite(now):
+            return False
+        return now < self.resting_until
+
+    def rest_remaining(self, now: float) -> float:
+        if self.resting_until is None or not math.isfinite(now):
+            return 0.0
+        return max(0.0, self.resting_until - now)
+
+    def begin(self, now: float, total: float | None) -> None:
+        """Start a fresh round, anchored on the money in hand right now."""
+        self.index += 1
+        self.started_at = float(now) if math.isfinite(now) else None
+        self.start_total = float(total) if _readable(total) else 0.0
+        self.resting_until = None
+        self.last_reason = None
+        self._schedule_done = True
+
+    # ------------------------------------------------------- start schedule
+    @property
+    def start_at_seconds(self) -> float | None:
+        return clock_seconds(self.start_at)
+
+    def schedule_wait_until(self, now: float) -> float | None:
+        """The moment the FIRST round may begin, or ``None`` to start now.
+
+        Only the first round is gated: once a round has run, later rounds are
+        chained by the pause alone.  A time that has already passed today
+        starts the round immediately instead of idling for a whole day — an
+        operator who presses Start at 11:00 with a 09:15 schedule means "trade
+        now", not "wait until tomorrow".
+        """
+        target = self.start_at_seconds
+        if not self.enabled or target is None or self._schedule_done:
+            return None
+        if not math.isfinite(now):
+            return None
+        moment = datetime.fromtimestamp(now)
+        due = moment.replace(
+            hour=0, minute=0, second=0, microsecond=0
+        ).timestamp() + float(target)
+        if now >= due:
+            return None
+        return due
+
+    def waiting_to_start(self, now: float) -> bool:
+        return self.schedule_wait_until(now) is not None
+
+    def start_wait_remaining(self, now: float) -> float:
+        due = self.schedule_wait_until(now)
+        if due is None or not math.isfinite(now):
+            return 0.0
+        return max(0.0, due - now)
+
+    def rearm_schedule(self) -> None:
+        """Forget that a round ever ran, so the start time gates again."""
+        self.started_at = None
+        self.resting_until = None
+        self._schedule_done = False
+        self.last_reason = None
+
+    def round_pnl(self, total: float | None) -> float | None:
+        if not _readable(total):
+            return None
+        return float(total) - self.start_total
+
+    def time_left(self, now: float) -> float | None:
+        if not self.time_limit_on or self.started_at is None or not math.isfinite(now):
+            return None
+        return max(0.0, self.started_at + self.seconds - now)
+
+    def limit_reason(self, now: float, total: float | None) -> str | None:
+        """The limit this round has reached, or ``None``."""
+        if not self.enabled:
+            return None
+        if self.started_at is None or not math.isfinite(now):
+            return None
+        if self.time_limit_on and now - self.started_at >= self.seconds:
+            return "round time limit"
+        if self.profit_limit_on:
+            gained = self.round_pnl(total)
+            if gained is not None and gained >= self.profit:
+                return "round profit target"
+        return None
+
+    def finish(self, now: float, reason: str) -> None:
+        """Close the round and rest before the next one starts."""
+        self.last_reason = reason
+        self.started_at = None
+        if math.isfinite(now) and self.pause_seconds > 0:
+            self.resting_until = float(now) + float(self.pause_seconds)
+        else:
+            self.resting_until = None
+
+
+@dataclass
 class GuardSet:
     """Bundle so the orchestrator can hold one object."""
 
@@ -336,6 +493,7 @@ class GuardSet:
     adverse: AdverseStop = field(default_factory=AdverseStop)
     ladder: TargetLadder = field(default_factory=TargetLadder)
     window: TradingWindow = field(default_factory=TradingWindow)
+    rounds: AutoRounds = field(default_factory=AutoRounds)
 
     def blocked_entry_reason(self, clock_text: str) -> str | None:
         if not self.window.allows_entry(clock_text):
