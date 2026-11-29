@@ -709,6 +709,22 @@ class BotService:
         except (ValueError, TypeError) as exc:
             return {"ok": False, "message": str(exc)}
 
+        if "margin_asset" not in values:
+            with self._contracts_lock:
+                contracts = list(self._contracts)
+            for row in contracts:
+                if str(row.get("symbol", "")).upper() == values["symbol"]:
+                    # the quote asset is the margin currency the bot's sizing
+                    # math assumes (margin × leverage ÷ price); fall back to
+                    # the first supported margin asset when it is absent
+                    preferred = str(row.get("quote") or "")
+                    if not preferred:
+                        assets = row.get("margin_assets") or []
+                        preferred = assets[0] if assets else ""
+                    if preferred:
+                        values["margin_asset"] = str(preferred).upper()
+                    break
+
         store = StateStore(self.config.state_file)
         state = store.load()
         previous_symbol = state.symbol_params
@@ -925,6 +941,15 @@ class BotService:
             "symbol": symbol,
             "name": display or symbol,
             "leverage": number("max_leverage", "maxLeverage", "leverage"),
+            "quote": (text("quote", "quoteAsset") or "").upper(),
+            "category": (text("category") or "OTHER").upper(),
+            "margin_assets": [
+                str(a).upper()
+                for a in (row.get("margin_assets") or [])
+                if isinstance(a, str) and a.strip()
+            ],
+            "min_qty": number("min_qty", "minQty"),
+            "max_qty": number("max_qty", "maxQty"),
             "last_price": number("last_price", "lastPrice", "price", "c"),
             "change_pct": number("change_pct", "priceChangePercent", "P"),
         }

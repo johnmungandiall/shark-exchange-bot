@@ -118,6 +118,8 @@ class ContractRules:
             raise BrokerError(
                 f"contract {symbol} is not listed on this exchange "
                 f"(known symbols include: {', '.join(names[:8])} ...)"
+                f" — if {symbol} trades in another market (e.g. USDT), set "
+                "MARGIN_ASSET to that market"
             )
 
         min_qty = 0.0

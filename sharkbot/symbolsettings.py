@@ -11,8 +11,9 @@ from __future__ import annotations
 import re
 from typing import Any
 
-SYMBOL_SETTING_KEYS = ("symbol",)
+SYMBOL_SETTING_KEYS = ("symbol", "margin_asset")
 _SYMBOL_RE = re.compile(r"^[A-Z][A-Z0-9]*$")
+_MARGIN_ASSET_RE = re.compile(r"^[A-Z][A-Z0-9]*$")
 
 
 def symbol_settings_view(config: Any) -> dict[str, Any]:
@@ -62,13 +63,30 @@ def validate_symbol_updates(
             + ", ".join(unknown)
             + f" — editable: {', '.join(SYMBOL_SETTING_KEYS)}"
         )
-    missing = [name for name in SYMBOL_SETTING_KEYS if name not in updates]
+    missing = [name for name in ("symbol",) if name not in updates]
     if missing:
         raise ValueError("missing symbol setting(s): " + ", ".join(missing))
 
-    return {"symbol": _symbol(updates["symbol"], "Symbol", known=known)}
+    values = {"symbol": _symbol(updates["symbol"], "Symbol", known=known)}
+    raw_asset = updates.get("margin_asset")
+    if raw_asset is not None and not (
+        isinstance(raw_asset, str) and not raw_asset.strip()
+    ):
+        if isinstance(raw_asset, bool) or not isinstance(raw_asset, str):
+            raise ValueError(
+                f"margin_asset must be a currency name, not {type(raw_asset).__name__}"
+            )
+        asset = raw_asset.strip().upper()
+        if not _MARGIN_ASSET_RE.match(asset):
+            raise ValueError(
+                f"margin_asset must look like a currency, e.g. USDT — got {raw_asset!r}"
+            )
+        values["margin_asset"] = asset
+    return values
 
 
 def apply_to_config(config: Any, values: dict[str, Any]) -> None:
     """Write a validated symbol update onto a ``BotConfig``."""
     config.symbol = values["symbol"]
+    if "margin_asset" in values:
+        config.margin_asset = values["margin_asset"]

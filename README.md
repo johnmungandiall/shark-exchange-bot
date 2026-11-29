@@ -55,6 +55,22 @@ but different REST hosts and a different public stream URL):
 EXCHANGE=PI42
 ```
 
+### ETF / USDT-quoted contracts
+
+The bot can trade any listed contract, including USDT-quoted ETF futures such as
+`SOXLUSDT` (Semiconductor Bull 3x ETF — `TRADIFI_PERPETUAL`, max `20x`,
+`5.75 USDT` minimum notional).  Set the margin asset to match the contract's
+quote currency:
+
+```
+SYMBOL=SOXLUSDT                 MARGIN_ASSET=USDT
+LEVERAGE=20
+```
+
+Trading `SOXLUSDT` needs a funded **USDT futures wallet** on the exchange —
+`python -m sharkbot check` reads it and says plainly when it is missing.
+Existing INR-quoted pairs keep `MARGIN_ASSET=INR`.
+
 Optional overrides (defaults shown):
 
 ```

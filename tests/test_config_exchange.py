@@ -67,5 +67,12 @@ class ExchangeSelectionTests(unittest.TestCase):
             _load({"EXCHANGE": "BOGUS"})
 
 
+    def test_usdt_margin_asset_and_symbol_are_configurable(self):
+        config = _load({"SYMBOL": "SOXLUSDT", "MARGIN_ASSET": "USDT", "LEVERAGE": "20"})
+        self.assertEqual(config.symbol, "SOXLUSDT")
+        self.assertEqual(config.margin_asset, "USDT")
+        self.assertEqual(config.leverage, 20)
+
+
 if __name__ == "__main__":
     unittest.main()

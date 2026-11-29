@@ -577,6 +577,9 @@
     font-size: 11.5px;
     padding: 0 20px 28px;
   }
+.pick-filter { display:flex; gap:6px; margin-bottom:8px; }
+.pick-filter .pf { border:1px solid #3a4453; background:#202634; color:#9aa7bd; padding:4px 14px; border-radius:999px; cursor:pointer; font-size:12px; }
+.pick-filter .pf.on { background:#2b7ef5; border-color:#2b7ef5; color:#fff; }
 </style>
 </head>
 <body>
@@ -585,7 +588,7 @@
   <h1>Index Cross</h1>
   <span id="modeChip" class="chip stopped">—</span>
   <span id="runChip" class="chip stopped">stopped</span>
-  <span id="symbolChip" class="chip" style="color:var(--muted)">SOLINR</span>
+  <span id="symbolChip" class="chip" style="color:var(--muted)">—</span>
   <span id="connChip" class="chip stopped">connecting</span>
   <span class="chip" id="walChip" title="Wallet">
     <span class="k">Bal</span> <span class="v mono" id="walBalance">—</span>
@@ -1594,9 +1597,10 @@ $("btnModeLive").addEventListener("click", () => {
 });
 $("btnStart").addEventListener("click", async () => {
   if (selectedMode === "live") {
+    const sym = (currentState && currentState.config && currentState.config.symbol) || "this pair";
     const ok = await askConfirm(
       "Start LIVE trading?",
-      "This places real SOLINR futures orders with real funds.",
+      "This places real " + sym + " futures orders with real funds.",
       "Start LIVE",
       true
     );
@@ -1787,9 +1791,9 @@ const ORDER_SPECS = [
     help: "How much buying power each margin rupee gives." },
   { name: "margin_mode", label: "Margin mode", unit: "", min: null, max: null, step: null, kind: "select",
     help: "ISOLATED or CROSS." },
-  { name: "margin_per_trade_inr", label: "Margin per trade", unit: "INR", min: 0.01, max: 1e9, step: 1, kind: "number",
+  { name: "margin_per_trade_inr", label: "Margin per trade", unit: "", min: 0.01, max: 1e9, step: 1, kind: "number",
     help: "Margin budget applied to every entry (unless a fixed quantity is set)." },
-  { name: "fixed_quantity", label: "Fixed quantity", unit: "SOLINR", min: 0, max: 1500, step: 0.01, kind: "number",
+  { name: "fixed_quantity", label: "Fixed quantity", unit: "", min: 0, max: 1500, step: 0.01, kind: "number",
     help: "Optional override; empty = size by margin." },
 ];
 let orderBuilt = false;
@@ -1798,6 +1802,17 @@ const dirtyOrder = new Set();
 function renderOrderSettings(data) {
   const values = data.order_settings || {};
   const box = $("orderFields");
+  const cfg = data.config || {};
+  const marginAsset = cfg.margin_asset || "INR";
+  const symbol = cfg.symbol || "";
+  const row = (data.available_contracts || []).find((r) => r.symbol === symbol);
+  ORDER_SPECS.forEach((spec) => {
+    if (spec.name === "margin_per_trade_inr") spec.unit = marginAsset;
+    if (spec.name === "fixed_quantity") {
+      spec.unit = symbol;
+      if (row && row.max_qty) spec.max = row.max_qty;
+    }
+  });
   if (!orderBuilt && ORDER_SPECS.length) {
     box.innerHTML = ORDER_SPECS.map((spec) => {
       let control;
@@ -1811,7 +1826,7 @@ function renderOrderSettings(data) {
           `inputmode="decimal" autocomplete="off">`;
       }
       return `<label class="pfield">` +
-        `<span class="plabel">${escapeHtml(spec.label)} <em>(${escapeHtml(spec.unit)})</em></span>` +
+        `<span class="plabel">${escapeHtml(spec.label)} ${spec.unit ? `<em>(${escapeHtml(spec.unit)})</em>` : ""}</span>` +
         control +
         `<span class="phelp">${escapeHtml(spec.help)}</span>` +
         `</label>`;
@@ -2034,7 +2049,7 @@ the order-settings update is always a complete set. */
 const RIBBON_SPECS = [
   { name: "leverage", label: "Leverage (x)", min: 1, max: 100, step: 1,
     help: "Buying power per margin rupee (1-100)." },
-  { name: "margin_per_trade_inr", label: "Margin / trade (INR)", min: 0, max: 1e9, step: 1,
+  { name: "margin_per_trade_inr", label: "Margin / trade", min: 0, max: 1e9, step: 1,
     help: "Margin budget for every entry, unless a fixed quantity is set." },
   { name: "fixed_quantity", label: "Fixed qty", min: 0, max: 1500, step: 0.01,
     optional: true, help: "Optional override. Empty = size by margin." },
@@ -2065,6 +2080,18 @@ function buildRibbon() {
 }
 
 function renderRibbon(data) {
+  const cfg = data.config || {};
+  const marginAsset = cfg.margin_asset || "INR";
+  const symbol = cfg.symbol || "";
+  const row = (data.available_contracts || []).find((r) => r.symbol === symbol);
+  RIBBON_SPECS.forEach((spec) => {
+    if (spec.name === "margin_per_trade_inr") {
+      spec.label = "Margin / trade (" + marginAsset + ")";
+    }
+    if (spec.name === "fixed_quantity" && row && row.max_qty) {
+      spec.max = row.max_qty;
+    }
+  });
   buildRibbon();
   const values = data.order_settings || {};
   RIBBON_SPECS.forEach((spec) => {
@@ -2149,11 +2176,11 @@ function collectOrder() {
 const LADDER_SPECS = [
   { name: "enabled", label: "Target ladder", unit: "", min: null, max: null, step: null, kind: "select",
     help: "On = book profit at each rung and restart one step higher." },
-  { name: "step", label: "Step (target)", unit: "INR", min: 1, max: 1e9, step: 1, kind: "number",
+  { name: "step", label: "Step (target)", unit: "", min: 1, max: 1e9, step: 1, kind: "number",
     help: "Each rung = money in hand + step." },
   { name: "max_gap_enabled", label: "Max gap", unit: "", min: null, max: null, step: null, kind: "select",
     help: "On = keep the next rung at most this far above the money in hand." },
-  { name: "max_gap", label: "Max gap value", unit: "INR", min: 0, max: 1e9, step: 1, kind: "number",
+  { name: "max_gap", label: "Max gap value", unit: "", min: 0, max: 1e9, step: 1, kind: "number",
     help: "Ceiling: next rung ≤ money in hand + this. 0 = not configured." },
   { name: "seed_ticks", label: "Seed ticks", unit: "ticks", min: 1, max: 1000, step: 1, kind: "number",
     help: "Distinct ticks after a rung before a new line may form." },
@@ -2164,6 +2191,10 @@ const dirtyLadder = new Set();
 function renderLadderSettings(data) {
   const values = data.ladder_settings || {};
   const box = $("ladderFields");
+  const marginAsset = (data.config || {}).margin_asset || "INR";
+  LADDER_SPECS.forEach((spec) => {
+    if (spec.name === "step" || spec.name === "max_gap") spec.unit = marginAsset;
+  });
   if (!ladderBuilt && LADDER_SPECS.length) {
     box.innerHTML = LADDER_SPECS.map((spec) => {
       let control;
@@ -2176,7 +2207,7 @@ function renderLadderSettings(data) {
           `inputmode="decimal" autocomplete="off">`;
       }
       return `<label class="pfield">` +
-        `<span class="plabel">${escapeHtml(spec.label)} <em>(${escapeHtml(spec.unit)})</em></span>` +
+        `<span class="plabel">${escapeHtml(spec.label)} ${spec.unit ? `<em>(${escapeHtml(spec.unit)})</em>` : ""}</span>` +
         control +
         `<span class="phelp">${escapeHtml(spec.help)}</span>` +
         `</label>`;
@@ -2229,7 +2260,7 @@ const ROUND_SPECS = [
   { name: "seconds", label: "Round time", unit: "minutes", kind: "number",
     min: 0, max: 10080, step: 1,
     help: "How long one round may trade. 0 = no time limit." },
-  { name: "profit", label: "Round profit", unit: "INR", kind: "number",
+  { name: "profit", label: "Round profit", unit: "", kind: "number",
     min: 0, max: 1e9, step: 1,
     help: "Profit this round must earn to end it. 0 = no profit limit." },
   { name: "pause_seconds", label: "Rest between rounds", unit: "minutes", kind: "number",
@@ -2417,6 +2448,10 @@ function renderRibbonTimer(data, bot) {
 function renderRoundSettings(data) {
   const values = data.round_settings || {};
   const box = $("roundFields");
+  const marginAsset = (data.config || {}).margin_asset || "INR";
+  ROUND_SPECS.forEach((spec) => {
+    if (spec.name === "profit") spec.unit = marginAsset;
+  });
   if (!box) return;
   if (!roundsBuilt && ROUND_SPECS.length) {
     box.innerHTML = ROUND_SPECS.map((spec) => {
@@ -2522,6 +2557,7 @@ if (roundBtn) roundBtn.addEventListener("click", applyRounds);
    change, exactly like the exchange's own contract list, and one click (or
    Enter on a focused row) chooses it. */
 let contractsKey = "";
+let pickerCategory = "ALL"; // "ALL" | "ETF" — filter for the pair picker
 // what the row list was built from, so a 1.5 s refresh repaints values instead
 // of rebuilding the DOM under the user's cursor
 let pickerSymbol = "";
@@ -2566,9 +2602,15 @@ function buildPicker(rows, selected) {
       `</button>`
     );
   }).join("");
+  const filterBar =
+    `<div class="pick-filter" role="group" aria-label="Filter trading pairs">` +
+      `<button type="button" class="pf ${pickerCategory === "ALL" ? "on" : ""}" data-f="all">All</button>` +
+      `<button type="button" class="pf ${pickerCategory === "ETF" ? "on" : ""}" data-f="etf">ETF</button>` +
+    `</div>`;
   box.innerHTML =
     `<span class="plabel" style="display:block;margin-bottom:6px">` +
       `Trading pair <em>(market)</em></span>` +
+    filterBar +
     `<div class="picker" id="s_picker" role="listbox" aria-label="Trading pair">` +
       (list || `<div class="p-empty">No contracts were listed by the exchange.</div>`) +
     `</div>` +
@@ -2586,6 +2628,12 @@ function buildPicker(rows, selected) {
         event.preventDefault();
         selectContract(row.dataset.symbol || "");
       }
+    });
+  });
+  box.querySelectorAll(".pick-filter .pf").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      pickerCategory = btn.dataset.f === "etf" ? "ETF" : "ALL";
+      renderSymbolSettings(currentState || {});
     });
   });
   pickerSymbol = selected;
@@ -2614,11 +2662,15 @@ function paintPicker() {
 }
 
 function renderSymbolSettings(data) {
-  const rows = contractsOf(data);
+  const allRows = contractsOf(data);
+  const rows = pickerCategory === "ETF"
+    ? allRows.filter((row) => String(row.category || "").toUpperCase() === "ETF")
+    : allRows;
   const selected = currentSymbol(data);
-  // rebuild only when the contract SET changes; otherwise repaint the numbers,
-  // so a refresh never yanks the list out from under the user's cursor
-  const key = rows.map((row) => String(row.symbol)).join("|");
+  // rebuild only when the contract SET (or the ETF filter) changes; otherwise
+  // repaint the numbers, so a refresh never yanks the list out from under the
+  // user's cursor
+  const key = pickerCategory + "|" + rows.map((row) => String(row.symbol)).join("|");
   if (key !== contractsKey || !$("s_picker")) {
     buildPicker(rows, selected);
     contractsKey = key;

@@ -44,6 +44,28 @@ EXCHANGE_INFO = {
 }
 
 
+SOXL_EXCHANGE_INFO = {
+    "markets": ["INR", "USDT"],
+    "contracts": [
+        {
+            "name": "SOXLUSDT",
+            "pricePrecision": "2",
+            "quantityPrecision": "2",
+            "maxLeverage": "20",
+            "takerFee": 0.06,
+            "contractType": "TRADIFI_PERPETUAL",
+            "quoteAsset": "USDT",
+            "filters": [
+                {"maxQty": "110", "minQty": "0.01", "filterType": "MARKET_QTY_SIZE"},
+                {"maxQty": "110", "minQty": "0.01", "filterType": "LIMIT_QTY_SIZE"},
+                {"limit": "200", "filterType": "MAX_NUM_ORDERS"},
+                {"notional": "5.75", "filterType": "MIN_NOTIONAL"},
+            ],
+        }
+    ],
+}
+
+
 class ContractRulesTests(unittest.TestCase):
     def test_rules_are_read_from_exchange_info(self):
         rules = ContractRules.from_exchange_info(EXCHANGE_INFO, "SOLINR")
@@ -67,6 +89,17 @@ class ContractRulesTests(unittest.TestCase):
     def test_missing_contracts_array_raises(self):
         with self.assertRaises(BrokerError):
             ContractRules.from_exchange_info({"markets": []}, "SOLINR")
+
+    def test_soxl_usdt_rules_are_read_from_exchange_info(self):
+        rules = ContractRules.from_exchange_info(SOXL_EXCHANGE_INFO, "SOXLUSDT")
+        self.assertEqual(rules.symbol, "SOXLUSDT")
+        self.assertEqual(rules.price_precision, 2)
+        self.assertEqual(rules.quantity_precision, 2)
+        self.assertAlmostEqual(rules.min_qty, 0.01)
+        self.assertAlmostEqual(rules.max_qty, 110.0)
+        self.assertAlmostEqual(rules.min_notional, 5.75)
+        self.assertEqual(rules.max_leverage, 20)
+        self.assertAlmostEqual(rules.taker_fee_pct, 0.06)
 
 
 class FloorToStepTests(unittest.TestCase):
@@ -152,6 +185,32 @@ class BrokerSizingTests(unittest.TestCase):
         )
         broker = self.make(rules=small, margin_per_trade=10_000.0)
         self.assertAlmostEqual(broker.quantity_for_price(1000.0), 5.0)
+
+    def test_soxl_usdt_sizing_matches_live_arithmetic(self):
+        rules = ContractRules.from_exchange_info(SOXL_EXCHANGE_INFO, "SOXLUSDT")
+        broker = self.make(
+            symbol="SOXLUSDT", rules=rules, leverage=20, margin_per_trade=100.0
+        )
+        qty = broker.quantity_for_price(36.44)  # 100*20/36.44 = 54.884…
+        self.assertEqual(qty, 54.88)
+        self.assertAlmostEqual(qty * 36.44, 1999.83, places=2)
+
+    def test_soxl_usdt_order_is_clamped_to_the_contract_maximum(self):
+        rules = ContractRules.from_exchange_info(SOXL_EXCHANGE_INFO, "SOXLUSDT")
+        broker = self.make(
+            symbol="SOXLUSDT", rules=rules, leverage=20, margin_per_trade=500.0
+        )
+        qty = broker.quantity_for_price(36.44)  # 500*20/36.44 ≈ 274.4 > 110
+        self.assertEqual(qty, 110.0)
+
+    def test_soxl_usdt_min_notional_is_enforced(self):
+        rules = ContractRules.from_exchange_info(SOXL_EXCHANGE_INFO, "SOXLUSDT")
+        broker = self.make(
+            symbol="SOXLUSDT", rules=rules, leverage=20, margin_per_trade=0.1
+        )
+        with self.assertRaises(BrokerError) as caught:
+            broker.quantity_for_price(36.44)
+        self.assertIn("minimum", str(caught.exception))
 
 
 class FakeLiveClient:

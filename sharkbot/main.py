@@ -124,7 +124,13 @@ def cmd_check(config: BotConfig) -> int:
     try:
         wallet = client.futures_wallet(config.margin_asset)
     except Exception as exc:  # noqa: BLE001 - read-only diagnostic
-        print(f"Wallet       : unreadable ({exc})")
+        hint = ""
+        if config.margin_asset != "INR":
+            hint = (
+                f" — is a {config.margin_asset} futures wallet funded "
+                "on this account?"
+            )
+        print(f"Wallet       : unreadable ({exc}){hint}")
     else:
         raw_available = wallet.get("maxWithdrawableBalance") or wallet.get(
             "withdrawableBalance"
@@ -370,8 +376,13 @@ def cmd_ui(
     def fetch_wallet() -> dict:
         return make_history_client().futures_wallet(config.margin_asset)
 
+    # A rotating window over the contract list decides which rows get a live
+    # ticker on each refresh, so the public rate budget holds even with the
+    # full cross-market list (INR + USDT).
+    ticker_cursor = [0]
+
     def fetch_symbols() -> list[str]:
-        info = make_history_client().exchange_info(config.margin_asset)
+        info = make_history_client().exchange_info()
         contracts = info.get("contracts") if isinstance(info, dict) else None
         if not isinstance(contracts, list):
             return []
@@ -391,7 +402,7 @@ def cmd_ui(
         rather than dropping the contract — an unreadable price must never make
         a tradeable pair disappear from the picker.
         """
-        info = make_history_client().exchange_info(config.margin_asset)
+        info = make_history_client().exchange_info()
         contracts = info.get("contracts") if isinstance(info, dict) else None
         if not isinstance(contracts, list):
             return []
@@ -403,21 +414,60 @@ def cmd_ui(
             if not name:
                 continue
             symbol = str(name).upper()
+            tags = [str(t) for t in (contract.get("tags") or [])]
+            is_etf = (
+                any("etf" in t.lower() for t in tags)
+                or "etf" in str(contract.get("contractName") or "").lower()
+            )
             row = {
                 "symbol": symbol,
                 "name": contract.get("contractName") or symbol,
                 "leverage": contract.get("maxLeverage"),
+                "quote": str(contract.get("quoteAsset") or ""),
+                "category": "ETF" if is_etf else "OTHER",
+                "margin_assets": [
+                    str(a).upper()
+                    for a in (contract.get("marginAssetsSupported") or [])
+                    if isinstance(a, str) and a.strip()
+                ],
+                "min_qty": None,
+                "max_qty": None,
                 "last_price": None,
                 "change_pct": None,
             }
+            for rule in contract.get("filters") or []:
+                if not isinstance(rule, dict):
+                    continue
+                if str(rule.get("filterType", "")).endswith("QTY_SIZE"):
+                    try:
+                        row["min_qty"] = float(rule["minQty"])
+                    except (KeyError, TypeError, ValueError):
+                        pass
+                    try:
+                        row["max_qty"] = float(rule["maxQty"])
+                    except (KeyError, TypeError, ValueError):
+                        pass
+            rows.append(row)
+
+        # Live prices for EVERY listed contract would far exceed the public
+        # 60 requests/minute budget once USDT-market contracts are included, so
+        # a rotating window of rows gets a ticker per refresh; the rest keep
+        # their "—" placeholder until their turn comes around.
+        budget = 30
+        if len(rows) <= budget:
+            decorated = rows
+        else:
+            start = ticker_cursor[0] % len(rows)
+            decorated = [rows[(start + i) % len(rows)] for i in range(budget)]
+            ticker_cursor[0] = (start + budget) % len(rows)
+        for row in decorated:
             try:
-                ticker = make_history_client().ticker(symbol)
+                ticker = make_history_client().ticker(row["symbol"])
             except Exception:  # noqa: BLE001 - the row stays, its numbers do not
                 ticker = {}
             if isinstance(ticker, dict):
                 row["last_price"] = ticker.get("c") or ticker.get("lastPrice")
                 row["change_pct"] = ticker.get("P") or ticker.get("priceChangePercent")
-            rows.append(row)
         return rows
 
     service = BotService(

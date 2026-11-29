@@ -265,7 +265,7 @@ class ServiceTests(unittest.TestCase):
         service = make_service(self.tmp)
         service._contracts_fetcher = lambda: [
             {"symbol": "SOLINR", "name": "Solana", "max_leverage": "100",
-             "last_price": "6838", "change_pct": "4.823"},
+             "last_price": "6838", "change_pct": "4.823", "category": "ETF"},
             {"symbol": "btcinr", "contractName": "Bitcoin", "maxLeverage": 150},
             {"contractName": "no symbol at all"},
             "not a dict",
@@ -282,6 +282,8 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(btc["name"], "Bitcoin")
         self.assertAlmostEqual(btc["leverage"], 150.0)
         self.assertIsNone(btc["last_price"])
+        self.assertEqual(sol["category"], "ETF")
+        self.assertEqual(btc["category"], "OTHER")
 
         snapshot = service.snapshot()
         self.assertEqual(snapshot["available_contracts"], rows)
@@ -290,6 +292,23 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(snapshot["available_symbols"], ["BTCINR", "SOLINR"])
         self.assertTrue(service.update_symbol_settings({"symbol": "SOLINR"})["ok"])
         self.assertFalse(service.update_symbol_settings({"symbol": "NOPEINR"})["ok"])
+
+    def test_selecting_a_usdt_pair_persists_its_margin_asset(self):
+        service = make_service(self.tmp)
+        service._contracts_fetcher = lambda: [
+            {"symbol": "SOXLUSDT", "name": "Semiconductor Bull 3x ETF",
+             "max_leverage": "20", "quote": "USDT",
+             "margin_assets": ["INR", "USDT"]},
+            {"symbol": "SOLINR", "name": "Solana", "max_leverage": "100"},
+        ]
+        service.refresh_contracts()
+        self.assertEqual(service.config.margin_asset, "INR")
+        result = service.update_symbol_settings({"symbol": "SOXLUSDT"})
+        self.assertTrue(result["ok"], result.get("message"))
+        self.assertEqual(service.config.symbol, "SOXLUSDT")
+        self.assertEqual(service.config.margin_asset, "USDT")
+        saved = StateStore(service.config.state_file).load().symbol_params
+        self.assertEqual(saved, {"symbol": "SOXLUSDT", "margin_asset": "USDT"})
 
     def test_a_failed_contract_fetch_is_reported_not_fatal(self):
         service = make_service(self.tmp)
