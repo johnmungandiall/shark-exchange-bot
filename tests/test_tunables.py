@@ -358,15 +358,19 @@ class UiParamsEndpointTests(unittest.TestCase):
     def test_the_page_has_a_sideways_ribbon_strip(self):
         with urllib.request.urlopen(self.base + "/", timeout=5) as response:
             html = response.read().decode()
-        # compact strip in the second ribbon, mirroring the Settings modal
+        # compact preset bar in the second ribbon, replacing the raw sliders
         self.assertIn('id="sidewayRibbon"', html)
+        self.assertIn("CHOP FILTER", html)
         self.assertIn('id="r_sidewayModeToggle"', html)
-        self.assertIn('id="btnApplySidewaysRibbon"', html)
-        # sliders are built from the same practical-range table with rs_*/rv_* ids
-        self.assertIn('id="rs_${escapeHtml(spec.name)}"', html)
-        self.assertIn('id="rv_${escapeHtml(spec.name)}"', html)
-        self.assertIn("fmtSidewayValue", html)
-        self.assertIn("updateSidewayRibbonApply", html)
+        for preset in ("off", "auto", "loose", "balanced", "strict"):
+            self.assertIn(f'data-preset="{preset}"', html)
+        for label in ("Loose", "Balanced", "Strict"):
+            self.assertIn(f">{label}<", html)
+        self.assertIn('id="btnSidewayCustom"', html)
+        self.assertIn('id="sidewayRibbonStatus"', html)
+        # the old ribbon sliders are gone
+        self.assertNotIn('id="rs_${escapeHtml(spec.name)}"', html)
+        self.assertNotIn("buildSidewayRibbon", html)
 
     def test_posting_sideways_values_applies_and_enables_status(self):
         self.assertTrue(self.service.start(live=False)["ok"])
