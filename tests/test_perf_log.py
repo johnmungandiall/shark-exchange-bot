@@ -432,6 +432,64 @@ class OrchestratorPerfTests(unittest.TestCase):
         self.assertTrue(live_snaps, "no settings snapshot from live update")
         self.assertAlmostEqual(live_snaps[-1]["strategy"]["offset_pct"], 0.9)
 
+    def test_stop_then_start_reuses_logs(self):
+        os.environ["PERF_LOG_ENABLED"] = "true"
+        os.environ["PERF_LOG_DIR"] = str(self.logs())
+        self.addCleanup(os.environ.pop, "PERF_LOG_ENABLED", None)
+        self.addCleanup(os.environ.pop, "PERF_LOG_DIR", None)
+
+        service = make_service(self.tmp)
+        self.addCleanup(service.stop)
+        self.assertTrue(service.start(live=False)["ok"])
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not service.running:
+            time.sleep(0.02)
+        time.sleep(1.0)
+        self.assertTrue(service.stop()["ok"])
+        # chart log is closed by stop; the perf file holds the first session
+        self.assertTrue(service.chart_log.enabled)
+        # second session must re-open both logs lazily
+        self.assertTrue(service.start(live=False)["ok"])
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not service.running:
+            time.sleep(0.02)
+        time.sleep(1.0)
+        before = len(self.read_events())
+        result = service.update_params({"offset_pct": 0.9})
+        self.assertTrue(result["ok"], result.get("message"))
+        after = self.read_events()
+        # the snapshot must be produced AFTER the second start (perf log was
+        # re-opened), not left over from session 1
+        self.assertGreater(len(after), before)
+        snaps = [e for e in after if e["event"] == "settings_snapshot"]
+        self.assertTrue(snaps)
+        self.assertAlmostEqual(snaps[-1]["strategy"]["offset_pct"], 0.9)
+
+    def test_atexit_hook_closes_live_chart_logs(self):
+        from sharkbot.chartlog import ChartLog
+        from sharkbot.service import _ATEXIT_REGISTRY, _atexit_close_chart_logs
+        import weakref
+
+        log = ChartLog(enabled=True, directory=self.tmp / "chartlogs")
+        log.write_tick(time.time(), 100.0, None, None, None)
+        self.assertIsNotNone(log._fh)
+
+        class Stub:
+            def __init__(self, chart_log):
+                self.chart_log = chart_log
+
+            def _close_chart_log(self):
+                self.chart_log.close()
+
+        stub = Stub(log)
+        _ATEXIT_REGISTRY.append(weakref.ref(stub))
+        try:
+            _atexit_close_chart_logs()
+            self.assertIsNone(log._fh)  # the hook actually closed the log
+            self.assertEqual(_ATEXIT_REGISTRY, [])  # and pruned the registry
+        finally:
+            log.close()
+
     def test_round_start_end_events(self):
         bot, feed, clock, _broker, _client = build(self.tmp, perf_log=self.log())
         bot.guards.rounds = AutoRounds(

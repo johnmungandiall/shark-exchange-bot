@@ -26,7 +26,8 @@ Design notes:
   slow disk cannot stall the trading loop; ``read_range`` and ``earliest_t``
   flush first (only when the buffer is non-empty), and a public ``flush()``
   exists for the service's timer/close paths;
-- old days are pruned at rollover (``CHART_LOG_RETENTION_DAYS``).
+- old days are pruned at rollover (``CHART_LOG_RETENTION_DAYS``); a value of
+  0 disables pruning entirely (all days are kept).
 """
 
 from __future__ import annotations
@@ -147,6 +148,29 @@ class ChartLog:
         except OSError as exc:
             self._warn("chart log prune scan failed", exc)
 
+    def _read_tail_t(self, path: Path) -> float | None:
+        """Last tick time already present in a file (bounded tail scan)."""
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(0, 2)
+                size = fh.tell()
+                if not size:
+                    return None
+                fh.seek(max(0, size - 8192))
+                data = fh.read().decode("utf-8", errors="replace")
+        except OSError:
+            return None
+        for line in reversed(data.splitlines()):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                return float(obj["t"])
+            except (ValueError, TypeError, KeyError):
+                continue
+        return None
+
     def _ensure_open_for_day(self, day: str) -> bool:
         if not self.enabled or self.directory is None:
             return False
@@ -159,8 +183,14 @@ class ChartLog:
             self.directory.mkdir(parents=True, exist_ok=True)
             self._prune_old()
             path = self.directory / f"chart_{day}.jsonl"
-            self._fh = open(path, "a", encoding="utf-8")
+            # newline="\n" so files and byte offsets are identical across OSes
+            self._fh = open(path, "a", encoding="utf-8", newline="\n")
             self._day = day
+            # init the monotonic guard from what the file already holds
+            # (a restart with a clock behind the last logged tick must not
+            # unsort today's file)
+            if self._last_t is None:
+                self._last_t = self._read_tail_t(path)
             return True
         except OSError as exc:
             self._warn("chart log unavailable", exc)
@@ -208,6 +238,11 @@ class ChartLog:
                 return  # backwards clock jump / reorder — drop
             if not self._ensure_open_for_day(day):
                 return
+            # _ensure_open_for_day may have initialized _last_t from the file's
+            # tail (restart with a clock behind the last logged tick) — re-check
+            # after opening so that tick is still dropped
+            if self._last_t is not None and now < self._last_t:
+                return
             self._last_t = now
             self._buf.append(line)
             if (
@@ -237,7 +272,7 @@ class ChartLog:
             # append-only growth: read only the new bytes, keep old entries
             extended = list(entries)
             new_known = known
-            ok = True
+            last_complete = known
             try:
                 with open(path, "rb") as fh:
                     fh.seek(known)
@@ -247,25 +282,28 @@ class ChartLog:
                         if not line:
                             break
                         if not line.endswith(b"\n"):
-                            ok = False  # partial trailing line — stop
-                            break
+                            break  # partial trailing line — stop here
+                        last_complete = offset + len(line)
                         try:
                             obj = json.loads(line.decode("utf-8"))
                             t = float(obj["t"])
                         except (ValueError, TypeError, KeyError):
                             continue
                         extended.append((t, offset))
-                    if ok:
-                        new_known = fh.tell()
+                    new_known = fh.tell()
             except OSError as exc:
                 self._warn("chart log index extend failed", exc)
                 return entries
-            if len(extended) == len(entries) or not ok:
-                # nothing new (or truncated mid-line): leave index as-is
-                return extended
-            self._index_cache[path] = [new_known, extended]
+            # Roll the known offset back to the last COMPLETE line: if the scan
+            # stopped on a partial trailing line (writer mid-flush), EOF is past
+            # the last good line and advancing would make the finished line
+            # invisible forever.
+            if new_known > last_complete:
+                new_known = last_complete
+            if len(extended) > len(entries):
+                self._index_cache[path] = [new_known, extended]
             return extended
-        # full rebuild
+        # full rebuild (also when the file shrank / was replaced)
         entries: list[tuple[float, int]] = []
         known = 0
         try:
@@ -305,25 +343,37 @@ class ChartLog:
         with self._lock:
             self._flush_locked()
         try:
-            start_day = _parse_day(_day_of(start))
-            end_day = _parse_day(_day_of(end))
+            start_f = float(start)
+            end_f = float(end)
         except (OverflowError, OSError, ValueError):
             return []
-        if start_day is None:
+        # Clamp absurd spans to the 31-day scan horizon so a bad caller asking
+        # for (0, now) gets the recent past, not a silent empty result.
+        span_cap = _MAX_DAY_SCAN * 86400
+        if end_f - start_f > span_cap:
+            start_f = end_f - span_cap
+        if end_f <= start_f:
+            return []
+        try:
+            start_day = _parse_day(_day_of(start_f))
+            end_day = _parse_day(_day_of(end_f))
+        except (OverflowError, OSError, ValueError):
+            return []
+        if start_day is None or end_day is None:
             return []
         out: list[tuple[float, float, Any, Any, Any]] = []
         day = start_day
         guard = 0
-        while day is not None and (end_day is None or day <= end_day) and guard < _MAX_DAY_SCAN:
+        while day is not None and day <= end_day and guard <= _MAX_DAY_SCAN:
             path = self.directory / f"chart_{day.strftime('%Y-%m-%d')}.jsonl"
             if path.is_file():
                 entries = self._build_index(path)
                 if entries:
-                    i = bisect.bisect_left(entries, (start, -1))
+                    i = bisect.bisect_left(entries, (start_f, -1))
                     try:
                         with open(path, encoding="utf-8") as fh:
                             for t, offset in entries[i:]:
-                                if t > end:
+                                if t > end_f:
                                     break
                                 fh.seek(offset)
                                 line = fh.readline()
@@ -334,9 +384,9 @@ class ChartLog:
                                     t2 = float(obj["t"])
                                 except (ValueError, TypeError, KeyError):
                                     continue
-                                if t2 < start:
+                                if t2 < start_f:
                                     continue
-                                if t2 > end:
+                                if t2 > end_f:
                                     break
                                 try:
                                     price = float(obj.get("price"))

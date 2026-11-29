@@ -321,7 +321,9 @@ def _make_handler(ui: UiServer):
                 query = self.path.split("?", 1)[1] if "?" in self.path else ""
                 q = parse_qs(query)
                 chart_window = _query_int(q, "chart_window", None, 7 * 86400)
-                chart_offset_s = _query_int(q, "chart_offset_s", 0, 30 * 86400)
+                # offset cap mirrors the default retention (7d); chart_earliest
+                # is the ground truth bound, so older windows come back empty
+                chart_offset_s = _query_int(q, "chart_offset_s", 0, 7 * 86400)
                 chart_bucket_s = _query_int(q, "chart_bucket_s", 0, 86400)
                 chart_end = None
                 raw_end = q.get("chart_end", [""])[0]

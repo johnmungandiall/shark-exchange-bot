@@ -1627,11 +1627,15 @@ class Orchestrator:
 
     @staticmethod
     def _sample_with_gaps(ticks, limit):
-        """Stride-sample, splitting the series at large gaps.
+        """Stride-sample within segments, splitting the series at large gaps.
 
-        A break is emitted (price=None) when consecutive ticks are farther apart
-        than 5x the median interval (min 2s) — this keeps a restart or feed
-        outage from drawing a straight line across the downtime.
+        A break (price=None) separates consecutive ticks farther apart than 5x
+        the median interval (min 2s).  Break markers are ALWAYS preserved —
+        they are the reason this sampler exists — so the total-point clamp
+        below never strides across a marker.  Each segment receives a
+        proportional share of the budget left after the markers.  Only when
+        the markers alone exhaust the budget (more breaks than points) does it
+        degrade to a plain stride sample, which is the documented fallback.
         """
         if not ticks:
             return []
@@ -1656,19 +1660,72 @@ class Orchestrator:
             prev = tick
         if current:
             segments.append(current)
+
+        k = len(segments) - 1  # number of break markers
+        if k >= limit:
+            # markers alone exhaust the budget — degrade to a plain stride
+            n = len(ticks)
+            step = (n + limit - 1) // limit if n > limit else 1
+            picked = ticks[::step]
+            last = ticks[-1]
+            if picked[-1][0] != last[0]:
+                if len(picked) >= limit:
+                    picked[-1] = last
+                else:
+                    picked.append(last)
+            return [
+                {
+                    "t": round(t, 3),
+                    "price": price,
+                    "above": above,
+                    "baseline": baseline,
+                    "below": below,
+                }
+                for t, price, above, baseline, below in picked
+            ]
+
+        budget = limit - k
         total = sum(len(s) for s in segments) or 1
+        budgets = [max(1, (budget * len(s)) // total) for s in segments]
+        while sum(budgets) > budget:
+            m = max(range(len(budgets)), key=lambda i: budgets[i])
+            if budgets[m] <= 1:
+                break
+            budgets[m] -= 1
+        if sum(budgets) > budget:
+            # still over after trimming (every segment at its floor) — degrade
+            n = len(ticks)
+            step = (n + limit - 1) // limit if n > limit else 1
+            picked = ticks[::step]
+            last = ticks[-1]
+            if picked[-1][0] != last[0]:
+                if len(picked) >= limit:
+                    picked[-1] = last
+                else:
+                    picked.append(last)
+            return [
+                {
+                    "t": round(t, 3),
+                    "price": price,
+                    "above": above,
+                    "baseline": baseline,
+                    "below": below,
+                }
+                for t, price, above, baseline, below in picked
+            ]
+
         out: list[tuple] = []
         for idx, seg in enumerate(segments):
-            if idx and out:
-                mid = (out[-1][0] + seg[0][0]) / 2.0
+            if idx:
+                mid = (segments[idx - 1][-1][0] + seg[0][0]) / 2.0
                 out.append((mid, None, None, None, None))  # break marker
-            budget = max(1, round(limit * len(seg) / total))
+            b = budgets[idx]
             n = len(seg)
-            step = (n + budget - 1) // budget if n > budget else 1
+            step = (n + b - 1) // b if n > b else 1
             picked = seg[::step]
             last = seg[-1]
             if picked[-1][0] != last[0]:
-                if len(picked) >= budget:
+                if len(picked) >= b:
                     picked[-1] = last
                 else:
                     picked.append(last)

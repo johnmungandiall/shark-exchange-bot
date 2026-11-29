@@ -834,6 +834,44 @@ class ChartHistoryOffsetTests(unittest.TestCase):
         prices = [p["price"] for p in series]
         self.assertIn(None, prices)  # break marker separates the two clusters
 
+    def test_gap_markers_survive_total_clamp(self):
+        log = ChartLog(enabled=True, directory=self.tmp)
+        self.addCleanup(log.close)
+        t0 = 1_700_000_000.0
+        # five clusters, each of 10 ticks, separated by large gaps -> 5 segments
+        for c in range(5):
+            base = t0 - 5000 + c * 1000
+            for i in range(10):
+                log.write_tick(base + i, 1000.0 + c * 10 + i, None, None, None)
+        bot, feed, clock, _broker, _ = build(self.tmp, chart_log=log)
+        # a small limit forces the total clamp; every break marker must survive
+        series = bot.chart_series(window_s=6000, max_points=12)
+        self.assertLessEqual(len(series), 12)
+        markers = [p for p in series if p["price"] is None]
+        self.assertEqual(len(markers), 4)  # 5 segments -> 4 break markers kept
+
+    def test_ohlc_buckets_are_epoch_aligned_and_include_boundaries(self):
+        log = ChartLog(enabled=True, directory=self.tmp)
+        self.addCleanup(log.close)
+        t0 = 1_700_000_000.0
+        # window is [t0-8920, t0-8800] (window_s=120, end_s=t0-8800)
+        window_start = t0 - 8920
+        window_end = t0 - 8800
+        for t, price in [(window_start, 1000.0), (window_start + 1, 1001.0),
+                         (window_end - 1, 1002.0), (window_end, 1003.0)]:
+            log.write_tick(t, price, None, None, None)
+        bot, feed, clock, _broker, _ = build(self.tmp, chart_log=log)
+        bars = bot.chart_series(window_s=120, end_s=t0 - 8800, bucket_s=30)
+        self.assertTrue(bars)
+        # every bar aligns to an absolute epoch multiple of the bucket
+        for bar in bars:
+            self.assertEqual(bar["t"] % 30, 0.0)
+        # both boundary ticks (exactly on start and end) are included
+        lows = [bar["low"] for bar in bars]
+        highs = [bar["high"] for bar in bars]
+        self.assertIn(1000.0, lows)
+        self.assertIn(1003.0, highs)
+
 
 if __name__ == "__main__":
     unittest.main()

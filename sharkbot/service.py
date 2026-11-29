@@ -25,6 +25,7 @@ from .feed import PriceFeed, SocketPriceFeed
 from .guards import TargetLadder
 from .chartlog import ChartLog
 import atexit
+import weakref
 from .perf_log import PerfLog, settings_snapshot
 from .orchestrator import Orchestrator
 from .ordersettings import apply_to_config, order_settings_view, validate_order_updates
@@ -88,6 +89,30 @@ class MemoryLogHandler(logging.Handler):
             self._records.clear()
 
 
+_ATEXIT_REGISTRY: list = []
+
+
+def _atexit_close_chart_logs() -> None:
+    """Close every live BotService chart log at process exit (module-level).
+
+    Processes each entry once and drops dead weakrefs, so a long-lived process
+    cannot accumulate BotService instances through the registry.
+    """
+    pending = list(_ATEXIT_REGISTRY)
+    _ATEXIT_REGISTRY.clear()
+    for ref in pending:
+        svc = ref()
+        if svc is None:
+            continue
+        try:
+            svc._close_chart_log()
+        except Exception:  # noqa: BLE001 - best-effort at exit
+            pass
+
+
+atexit.register(_atexit_close_chart_logs)
+
+
 class BotService:
     """Owns the bot thread and exposes start / stop / square-off."""
 
@@ -115,7 +140,7 @@ class BotService:
         # on stop and at process exit so the last up-to-1s of ticks survive
         self._chart_flush_stop = threading.Event()
         self._chart_flush_thread: threading.Thread | None = None
-        atexit.register(self._close_chart_log)
+        _ATEXIT_REGISTRY.append(weakref.ref(self))
         self._builder = builder
         self._guards_factory = guards_factory
         self.log_handler = log_handler
