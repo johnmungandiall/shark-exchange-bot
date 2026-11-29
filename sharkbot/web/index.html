@@ -644,7 +644,7 @@
 <dialog id="apiConfigDialog" aria-labelledby="apiConfigTitle">
   <div class="settings-head">
     <h2 id="apiConfigTitle">Config</h2>
-    <span class="sub">Shark Exchange API credentials</span>
+    <span class="sub">Exchange API credentials</span>
     <span class="spacer"></span>
     <button type="button" class="ghost" id="btnCloseApiConfigTop"
             aria-label="Close config" title="Close (Esc)">&times;</button>
@@ -656,7 +656,7 @@
       <p class="note" id="apiCfgNote">
         These connect the bot to the exchange and are saved on this machine.
         They bind when the bot starts. Leave a field blank to keep its current
-        value.
+        value. Pick the exchange first (Shark or Pi42).
       </p>
       <div style="margin-top:8px;display:flex;gap:8px">
         <button type="button" class="primary" id="btnSaveApiCfg">Save credentials</button>
@@ -1903,9 +1903,12 @@ $("btnApplyApi").addEventListener("click", applyApi);
 /* ------------------------------------------------------- config dialog */
 const API_CFG_SPECS = [
   { name: "api_key", label: "API key", kind: "password",
-    help: "Your Shark Exchange API key." },
+    help: "Your exchange API key." },
   { name: "api_secret", label: "API secret", kind: "password",
-    help: "Your Shark Exchange API secret." },
+    help: "Your exchange API secret." },
+  { name: "exchange", label: "Exchange", kind: "select",
+    options: ["SHARK", "PI42"],
+    help: "Which exchange the bot trades on (Shark or Pi42)." },
 ];
 let apiCfgBuilt = false;
 const dirtyApiCfg = new Set();
@@ -1922,16 +1925,29 @@ function renderApiCfg() {
   const box = $("apiCfgFields");
   if (!box) return;
   if (!apiCfgBuilt && API_CFG_SPECS.length) {
-    box.innerHTML = API_CFG_SPECS.map((spec) =>
-      `<label class="pfield">` +
-      `<span class="plabel">${escapeHtml(spec.label)}</span>` +
-      `<input type="password" id="ac_${spec.name}" autocomplete="new-password" ` +
-      `placeholder="${values.configured ? "saved — leave blank to keep" : "not set"}">` +
-      `<span class="phelp">${escapeHtml(spec.help)}</span>` +
-      `</label>`
-    ).join("");
-    box.querySelectorAll("input").forEach((el) => {
+    box.innerHTML = API_CFG_SPECS.map((spec) => {
+      if (spec.kind === "select") {
+        const current = (values.exchange || "SHARK").toUpperCase();
+        return `<label class="pfield">` +
+          `<span class="plabel">${escapeHtml(spec.label)}</span>` +
+          `<select id="ac_${spec.name}">` +
+          spec.options.map((opt) =>
+            `<option value="${opt}" ${opt === current ? "selected" : ""}>${escapeHtml(opt)}</option>`
+          ).join("") +
+          `</select>` +
+          `<span class="phelp">${escapeHtml(spec.help)}</span>` +
+          `</label>`;
+      }
+      return `<label class="pfield">` +
+        `<span class="plabel">${escapeHtml(spec.label)}</span>` +
+        `<input type="password" id="ac_${spec.name}" autocomplete="new-password" ` +
+        `placeholder="${values.configured ? "saved — leave blank to keep" : "not set"}">` +
+        `<span class="phelp">${escapeHtml(spec.help)}</span>` +
+        `</label>`;
+    }).join("");
+    box.querySelectorAll("input, select").forEach((el) => {
       el.addEventListener("input", () => dirtyApiCfg.add(el.id.replace(/^ac_/, "")));
+      el.addEventListener("change", () => dirtyApiCfg.add(el.id.replace(/^ac_/, "")));
     });
     apiCfgBuilt = true;
   }
@@ -1939,8 +1955,12 @@ function renderApiCfg() {
     const el = $("ac_" + spec.name);
     if (!el) return;
     if (!dirtyApiCfg.has(spec.name)) {
-      el.value = "";
-      el.placeholder = values.configured ? "saved — leave blank to keep" : "not set";
+      if (spec.kind === "select") {
+        el.value = (values.exchange || "SHARK").toUpperCase();
+      } else {
+        el.value = "";
+        el.placeholder = values.configured ? "saved — leave blank to keep" : "not set";
+      }
     }
   });
   const delBtn = $("btnDeleteApiCfg");
@@ -1960,11 +1980,16 @@ function saveApiCfg() {
   const body = {};
   for (const spec of API_CFG_SPECS) {
     const el = $("ac_" + spec.name);
-    const raw = el ? el.value.trim() : "";
-    if (raw) body[spec.name] = raw;
+    if (!el) continue;
+    if (spec.kind === "select") {
+      if (dirtyApiCfg.has(spec.name)) body[spec.name] = el.value.trim();
+    } else {
+      const raw = el.value.trim();
+      if (raw) body[spec.name] = raw;
+    }
   }
   if (!Object.keys(body).length) {
-    showApiCfgStatus("err", "Type a new API key or secret first.");
+    showApiCfgStatus("err", "Type a new API key, secret, or pick an exchange first.");
     return;
   }
   showApiCfgStatus("", "Saving credentials…");

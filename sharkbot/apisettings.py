@@ -21,7 +21,8 @@ from __future__ import annotations
 
 from typing import Any
 
-API_SETTING_KEYS = ("api_key", "api_secret")
+API_SETTING_KEYS = ("api_key", "api_secret", "exchange")
+VALID_EXCHANGES = frozenset({"SHARK", "PI42"})
 
 
 def _mask(value: str) -> str:
@@ -39,6 +40,7 @@ def api_settings_view(config: Any) -> dict[str, Any]:
     return {
         "api_key": _mask(config.api_key),
         "api_secret": _mask(config.api_secret),
+        "exchange": str(getattr(config, "exchange", "SHARK")).upper(),
         "configured": bool(config.api_key and config.api_secret),
     }
 
@@ -67,10 +69,17 @@ def validate_api_updates(updates: object) -> dict[str, Any]:
         if not text:
             # blank = "keep the current value" (partial edit)
             continue
+        if key == "exchange":
+            text = text.upper()
+            if text not in VALID_EXCHANGES:
+                raise ValueError(
+                    f"exchange must be one of {', '.join(sorted(VALID_EXCHANGES))}, "
+                    f"got {text!r}"
+                )
         values[key] = text
 
     if not values:
-        raise ValueError("provide an API key or an API secret to save")
+        raise ValueError("provide an API key, an API secret, or an exchange to save")
     return values
 
 
@@ -80,3 +89,5 @@ def apply_to_config(config: Any, values: dict[str, Any]) -> None:
         config.api_key = values["api_key"]
     if "api_secret" in values:
         config.api_secret = values["api_secret"]
+    if "exchange" in values:
+        config.exchange = values["exchange"].upper()

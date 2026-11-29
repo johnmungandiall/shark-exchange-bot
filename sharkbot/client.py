@@ -289,10 +289,14 @@ class SharkClient:
         limiter: RateLimiter | None = None,
         clock=time.time,
         clock_sync: ClockSync | None = None,
+        public_base_url: str | None = None,
     ) -> None:
         self.api_key = api_key
         self._secret = api_secret
         self.base_url = base_url.rstrip("/")
+        # Pi42 public market endpoints live on a different host than the
+        # authenticated ones; when set, public GETs route there instead.
+        self.public_base_url = public_base_url.rstrip("/") if public_base_url else None
         self.timeout = timeout
         self.max_retries = max_retries
         self.limiter = limiter or RateLimiter()
@@ -324,7 +328,10 @@ class SharkClient:
     def _url(self, path: str, query: str = "") -> str:
         if not path.startswith("/"):
             path = "/" + path
-        return f"{self.base_url}{path}" + (f"?{query}" if query else "")
+        host = self.base_url
+        if self.public_base_url and self._is_public(path):
+            host = self.public_base_url
+        return f"{host}{path}" + (f"?{query}" if query else "")
 
     @staticmethod
     def _is_public(path: str) -> bool:

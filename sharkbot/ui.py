@@ -29,6 +29,18 @@ DEFAULT_PORT = 8777
 ACTION_HEADER = "X-Sharkbot"
 PAGE_PATH = Path(__file__).resolve().parent / "web" / "index.html"
 
+# Upper bound on POST bodies.  Anything bigger (or malformed) is rejected with
+# a proper error instead of being silently swallowed as an empty object.
+MAX_BODY_BYTES = 64_000
+
+
+class _PayloadError(Exception):
+    """A request body that cannot be read; carries the HTTP status to send."""
+
+    def __init__(self, message: str, status: int = HTTPStatus.BAD_REQUEST) -> None:
+        super().__init__(message)
+        self.status = status
+
 
 class UiServer:
     """Serves the dashboard page and its small JSON API."""
@@ -103,6 +115,14 @@ class UiServer:
         """The complete settings document for the export endpoint."""
         return self.service.export_settings()
 
+    @staticmethod
+    def _extract_dict(body: dict[str, Any], key: str) -> dict[str, Any] | None:
+        """Pull a nested dict out of a posted body, or ``None`` when invalid."""
+        if key not in body:
+            return body
+        value = body[key]
+        return value if isinstance(value, dict) else None
+
     def do_action(self, name: str, body: dict[str, Any]) -> dict[str, Any]:
         if name == "start":
             return self.service.start(live=bool(body.get("live", False)))
@@ -113,45 +133,31 @@ class UiServer:
             return self.service.square_off()
         if name == "reset-pnl":
             return self.service.reset_pnl()
-        if name == "params":
-            # accept either a flat body or {"params": {...}}
-            values = body.get("params") if isinstance(body.get("params"), dict) else body
-            return self.service.update_params(values)
-        if name == "order-settings":
-            values = (
-                body.get("order_settings")
-                if isinstance(body.get("order_settings"), dict)
-                else body
-            )
-            return self.service.update_order_settings(values)
-        if name == "ladder-settings":
-            values = (
-                body.get("ladder_settings")
-                if isinstance(body.get("ladder_settings"), dict)
-                else body
-            )
-            return self.service.update_ladder_settings(values)
-        if name == "round-settings":
-            values = (
-                body.get("round_settings")
-                if isinstance(body.get("round_settings"), dict)
-                else body
-            )
-            return self.service.update_round_settings(values)
-        if name == "symbol-settings":
-            if "symbol_settings" in body and not isinstance(
-                body["symbol_settings"], dict
-            ):
-                return {"ok": False, "message": "symbol_settings must be an object"}
-            values = body.get("symbol_settings", body)
-            return self.service.update_symbol_settings(values)
-        if name == "api-settings":
-            values = (
-                body.get("api_settings")
-                if isinstance(body.get("api_settings"), dict)
-                else body
-            )
-            return self.service.update_api_settings(values)
+        # All *-settings payloads share one shape: either the values flat at the
+        # top level, or wrapped in a same-named object.  The wrap must be a real
+        # object — anything else is a client error, never a silent fallback.
+        if name in ("params", "order-settings", "ladder-settings", "round-settings",
+                    "symbol-settings", "api-settings"):
+            key = {
+                "params": "params",
+                "order-settings": "order_settings",
+                "ladder-settings": "ladder_settings",
+                "round-settings": "round_settings",
+                "symbol-settings": "symbol_settings",
+                "api-settings": "api_settings",
+            }[name]
+            values = self._extract_dict(body, key)
+            if values is None:
+                return {"ok": False, "message": f"{key} must be an object"}
+            handler = {
+                "params": self.service.update_params,
+                "order-settings": self.service.update_order_settings,
+                "ladder-settings": self.service.update_ladder_settings,
+                "round-settings": self.service.update_round_settings,
+                "symbol-settings": self.service.update_symbol_settings,
+                "api-settings": self.service.update_api_settings,
+            }[name]
+            return handler(values)
         if name == "clear-api-settings":
             return self.service.clear_api_settings()
         if name == "import":
@@ -175,6 +181,7 @@ def _make_handler(ui: UiServer):
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "sharkbot-ui/1.0"
+        timeout = 10.0  # a stalled client must not hold a daemon thread forever
 
         # -------------------------------------------------------- utilities
         def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
@@ -187,6 +194,9 @@ def _make_handler(ui: UiServer):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             try:
                 self.wfile.write(body)
@@ -199,6 +209,9 @@ def _make_handler(ui: UiServer):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             try:
                 self.wfile.write(body)
@@ -206,20 +219,54 @@ def _make_handler(ui: UiServer):
                 pass
 
         def _read_body(self) -> dict[str, Any]:
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except (TypeError, ValueError):
+            raw_len = self.headers.get("Content-Length")
+            if not raw_len:
                 return {}
-            if length <= 0 or length > 64_000:
+            try:
+                length = int(raw_len)
+            except ValueError as exc:
+                raise _PayloadError("invalid Content-Length") from exc
+            if length < 0:
+                raise _PayloadError("negative Content-Length")
+            if length > MAX_BODY_BYTES:
+                raise _PayloadError(
+                    f"payload too large ({length} > {MAX_BODY_BYTES} bytes)",
+                    status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                )
+            if length == 0:
                 return {}
             raw = self.rfile.read(length)
-            if not raw:
-                return {}
+            if len(raw) != length:
+                raise _PayloadError("truncated request body")
             try:
-                payload = json.loads(raw.decode("utf-8", errors="replace"))
-            except json.JSONDecodeError:
-                return {}
-            return payload if isinstance(payload, dict) else {}
+                payload = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise _PayloadError(f"invalid JSON: {exc}") from exc
+            if not isinstance(payload, dict):
+                raise _PayloadError("JSON body must be an object")
+            return payload
+
+        def _host_allowed(self) -> bool:
+            """Reject DNS-rebinding attacks: the Host must be a local alias.
+
+            Binding to 127.0.0.1 stops cross-origin ``fetch()``, but a hostile
+            domain can resolve to 127.0.0.1 (DNS rebinding) and then reach us
+            same-origin, bypassing the X-Sharkbot preflight rule.  Checking the
+            Host header closes that hole.
+            """
+            raw = (self.headers.get("Host") or "").strip().lower()
+            if raw.startswith("["):
+                hostname = raw.split("]", 1)[0] + "]"
+            else:
+                hostname = raw.rsplit(":", 1)[0]
+            allowed = {"127.0.0.1", "localhost", "[::1]", ui.host.lower()}
+            if hostname not in allowed:
+                self._send_json(
+                    {"ok": False, "message": f"invalid Host header {raw!r}"},
+                    status=HTTPStatus.FORBIDDEN,
+                )
+                return False
+            return True
 
         def _action_allowed(self) -> bool:
             """Block cross-site form posts: a custom header is required."""
@@ -239,6 +286,8 @@ def _make_handler(ui: UiServer):
 
         # ------------------------------------------------------------ routes
         def do_GET(self) -> None:  # noqa: N802 - required by BaseHTTPRequestHandler
+            if not self._host_allowed():
+                return
             path = self.path.split("?", 1)[0]
             if path in ("/", "/index.html"):
                 self._send_page()
@@ -258,6 +307,8 @@ def _make_handler(ui: UiServer):
             )
 
         def do_POST(self) -> None:  # noqa: N802 - required by BaseHTTPRequestHandler
+            if not self._host_allowed():
+                return
             path = self.path.split("?", 1)[0]
             if not path.startswith("/api/"):
                 self._send_json(
@@ -269,7 +320,11 @@ def _make_handler(ui: UiServer):
             # body is still unread leaves bytes in the socket, so on Windows the
             # close turns into an RST and the caller sees ConnectionAbortedError
             # instead of the intended 403 JSON — the rejection becomes invisible.
-            body = self._read_body()
+            try:
+                body = self._read_body()
+            except _PayloadError as exc:
+                self._send_json({"ok": False, "message": str(exc)}, status=exc.status)
+                return
             if not self._action_allowed():
                 return
             name = path[len("/api/"):]

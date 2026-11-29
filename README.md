@@ -47,6 +47,14 @@ API_KEY=...
 SECRET_KEY=...
 ```
 
+The exchange is chosen with `EXCHANGE` (default `SHARK`).  Set
+`EXCHANGE=PI42` to point the bot at Pi42 (same API contract — same operator —
+but different REST hosts and a different public stream URL):
+
+```
+EXCHANGE=PI42
+```
+
 Optional overrides (defaults shown):
 
 ```

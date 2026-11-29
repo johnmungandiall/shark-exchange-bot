@@ -18,6 +18,27 @@ from .engine import EngineParams, SideMode
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_API_BASE = "https://api.sharkexchange.in"
+DEFAULT_STATE_FILE = PROJECT_ROOT / "state" / "bot-state.json"
+DEFAULT_FEED_URL = "https://fawss.sharkexchange.in/"
+
+# Per-exchange presets: each names its REST hosts and its public stream URL.
+# The API contract is identical across exchanges (same operator, same
+# endpoints), so only the hosts differ.  Any value can still be overridden
+# explicitly with ``API_BASE_URL`` / ``PUBLIC_API_BASE_URL`` / ``FEED_URL``.
+EXCHANGE_DEFAULTS = {
+    "SHARK": {
+        "api_base": DEFAULT_API_BASE,
+        "public_api_base": "",
+        "feed_url": DEFAULT_FEED_URL,
+    },
+    "PI42": {
+        "api_base": "https://fapi.pi42.com",
+        "public_api_base": "https://api.pi42.com",
+        "feed_url": "https://fawss.pi42.com/",
+    },
+}
+
+VALID_EXCHANGES = frozenset(EXCHANGE_DEFAULTS)
 
 
 class ConfigError(RuntimeError):
@@ -73,7 +94,9 @@ class BotConfig:
     # --- exchange -----------------------------------------------------
     api_key: str
     api_secret: str
+    exchange: str = "SHARK"
     api_base: str = DEFAULT_API_BASE
+    public_api_base: str = ""
     symbol: str = "XAUINR"
     margin_asset: str = "INR"
 
@@ -133,7 +156,7 @@ class BotConfig:
     # --- operating mode ----------------------------------------------
     live: bool = False
     trading_window: tuple[str, str] | None = None  # e.g. ("09:15:00", "15:30:00")
-    state_file: Path = PROJECT_ROOT / "state" / "bot-state.json"
+    state_file: Path = DEFAULT_STATE_FILE
     log_file: Path = PROJECT_ROOT / "state" / "bot.log"
 
     def validate(self, *, require_credentials: bool = True) -> None:
@@ -218,19 +241,43 @@ def _parse_window(raw: str | None) -> tuple[str, str] | None:
     )
 
 
-def _api_base(env: dict[str, str]) -> str:
-    """Prefer an explicit API base; fall back to the documented one.
+def _api_base(env: dict[str, str], exchange: str) -> str:
+    """Prefer an explicit API base; fall back to the exchange's default.
 
-    ``EXCHANGE_URL`` in ``.env`` points at the marketing site, not the REST
-    host, so it is only used when it really names the API host.
+    ``EXCHANGE_URL`` points at the *marketing* site, not the REST host, so it
+    is only honoured for SHARK and only when it really names the API host — it
+    must never repoint Pi42 API keys at the Shark host by accident.
     """
-    explicit = env.get("API_BASE_URL") or env.get("SHARK_API_BASE")
+    explicit = (
+        env.get("API_BASE_URL")
+        or env.get(f"{exchange}_API_BASE")
+        or env.get(f"{exchange}_API_BASE_URL")
+    )
     if explicit:
-        return explicit.rstrip("/")
-    exchange_url = (env.get("EXCHANGE_URL") or "").rstrip("/")
-    if "api." in exchange_url:
-        return exchange_url
-    return DEFAULT_API_BASE
+        return explicit.strip().rstrip("/")
+    if exchange == "SHARK":
+        exchange_url = (env.get("EXCHANGE_URL") or "").strip().rstrip("/")
+        if "api." in exchange_url:
+            return exchange_url
+    return EXCHANGE_DEFAULTS[exchange]["api_base"]
+
+
+def _public_api_base(env: dict[str, str], exchange: str) -> str:
+    """Resolve the public market-data host.
+
+    Pi42 splits public vs authenticated hosts, so the public host is separately
+    configurable (``PUBLIC_API_BASE_URL``, or a per-exchange override).  An
+    explicit empty value clears the split (single-host mode); otherwise the
+    exchange's preset is used.
+    """
+    for key in (
+        "PUBLIC_API_BASE_URL",
+        f"{exchange}_PUBLIC_API_BASE",
+        f"{exchange}_PUBLIC_API_BASE_URL",
+    ):
+        if key in env:
+            return env[key].strip().rstrip("/")
+    return EXCHANGE_DEFAULTS[exchange]["public_api_base"]
 
 
 def load_config(
@@ -262,10 +309,29 @@ def load_config(
     )
 
     fixed_qty_raw = env.get("FIXED_QUANTITY", "").strip()
+    exchange_env = (env.get("EXCHANGE") or "SHARK").strip().upper()
+    if exchange_env not in VALID_EXCHANGES:
+        raise ConfigError(
+            f"EXCHANGE must be one of {', '.join(sorted(VALID_EXCHANGES))}, "
+            f"got {exchange_env!r}"
+        )
+    # API credentials and the exchange choice come ONLY from the dashboard's
+    # Config button (saved state), never from the environment — a saved exchange
+    # wins over the env default.  Unsaved => empty => non-UI commands refuse.
+    saved_credentials = _saved_api_credentials(DEFAULT_STATE_FILE)
+    exchange = (saved_credentials.get("exchange") or exchange_env).upper()
+    if exchange not in VALID_EXCHANGES:
+        raise ConfigError(
+            f"saved exchange must be one of {', '.join(sorted(VALID_EXCHANGES))}, "
+            f"got {exchange!r}"
+        )
+    exchange_defaults = EXCHANGE_DEFAULTS[exchange]
     config = BotConfig(
         api_key="",
         api_secret="",
-        api_base=_api_base(env),
+        exchange=exchange,
+        api_base=_api_base(env, exchange),
+        public_api_base=_public_api_base(env, exchange),
         symbol=(env.get("SYMBOL") or "XAUINR").strip().upper(),
         margin_asset=(env.get("MARGIN_ASSET") or "INR").strip().upper(),
         leverage=_as_int(env, "LEVERAGE", 20),
@@ -280,7 +346,11 @@ def load_config(
         price_freeze_s=_as_float(env, "PRICE_FREEZE_S", 60.0),
         request_timeout_s=_as_float(env, "REQUEST_TIMEOUT_S", 15.0),
         feed_transport=(env.get("FEED_TRANSPORT") or "websocket").strip().lower(),
-        feed_url=(env.get("FEED_URL") or "https://fawss.sharkexchange.in/").strip(),
+        feed_url=(
+            env.get("FEED_URL")
+            or env.get(f"{exchange}_FEED_URL")
+            or exchange_defaults["feed_url"]
+        ).strip(),
         engine=engine,
         adverse_stop_enabled=_as_bool(env, "ADVERSE_STOP_ENABLED", False),
         adverse_stop_pct=_as_float(env, "ADVERSE_STOP_PCT", 10.0),
@@ -300,10 +370,6 @@ def load_config(
         live=bool(live_override) if live_override is not None else _as_bool(env, "LIVE", False),
         trading_window=_parse_window(env.get("TRADING_WINDOW")),
     )
-    # API credentials come ONLY from the dashboard's Config button (saved state),
-    # never from the environment — so a deleted .env cannot silently swap in old
-    # keys.  Unsaved => empty => non-UI commands refuse with a clear message.
-    saved_credentials = _saved_api_credentials(config.state_file)
     if saved_credentials.get("api_key"):
         config.api_key = saved_credentials["api_key"]
     if saved_credentials.get("api_secret"):

@@ -343,7 +343,11 @@ class BotService:
                         )
                         feed = PriceFeed(client, self.config.symbol, clock=self._clock)
                     else:
-                        feed = SocketPriceFeed(self.config.symbol, clock=self._clock)
+                        feed = SocketPriceFeed(
+                            self.config.symbol,
+                            url=self.config.feed_url,
+                            clock=self._clock,
+                        )
                         feed.start()
                 else:
                     feed = PriceFeed(client, self.config.symbol, clock=self._clock)

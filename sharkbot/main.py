@@ -63,6 +63,7 @@ def build_clients(config: BotConfig, *, live: bool):
         api_secret=config.api_secret,
         base_url=config.api_base,
         timeout=config.request_timeout_s,
+        public_base_url=config.public_api_base or None,
     )
     common = dict(
         symbol=config.symbol,
@@ -206,7 +207,11 @@ def cmd_status(config: BotConfig) -> int:
     print("Engine      : " + ", ".join(f"{k}={v}" for k, v in engine.items()))
     print()
     client = SharkClient(
-        config.api_key, config.api_secret, config.api_base, timeout=config.request_timeout_s
+        config.api_key,
+        config.api_secret,
+        config.api_base,
+        timeout=config.request_timeout_s,
+        public_base_url=config.public_api_base or None,
     )
     try:
         positions = client.positions("OPEN", config.symbol)
@@ -228,7 +233,11 @@ def cmd_status(config: BotConfig) -> int:
 # ---------------------------------------------------------------- close-all
 def cmd_close_all(config: BotConfig) -> int:
     client = SharkClient(
-        config.api_key, config.api_secret, config.api_base, timeout=config.request_timeout_s
+        config.api_key,
+        config.api_secret,
+        config.api_base,
+        timeout=config.request_timeout_s,
+        public_base_url=config.public_api_base or None,
     )
     positions = client.positions("OPEN", config.symbol)
     if not positions:
@@ -262,7 +271,7 @@ def cmd_run(config: BotConfig, cycles: int | None = None) -> int:
             )
             feed = PriceFeed(client, config.symbol, clock=time.time)
         else:
-            feed = SocketPriceFeed(config.symbol, clock=time.time)
+            feed = SocketPriceFeed(config.symbol, url=config.feed_url, clock=time.time)
             feed.start()
     else:
         feed = PriceFeed(client, config.symbol, clock=time.time)
@@ -347,6 +356,7 @@ def cmd_ui(
             config.api_secret,
             config.api_base,
             timeout=config.request_timeout_s,
+            public_base_url=config.public_api_base or None,
         )
 
     def fetch_recent_orders() -> list[dict]:
