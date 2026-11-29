@@ -66,6 +66,51 @@ class ExchangeSelectionTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             _load({"EXCHANGE": "BOGUS"})
 
+    def test_sideways_skip_filters_default_to_off(self):
+        config = _load({})
+        self.assertEqual(config.engine.chop_window_s, 60.0)
+        self.assertEqual(config.engine.min_efficiency_ratio, 0.0)
+        self.assertEqual(config.engine.min_range_pct, 0.0)
+        self.assertEqual(config.engine.chop_max_crosses, 0)
+        self.assertEqual(config.engine.chop_cooldown_s, 0.0)
+
+    def test_sideways_skip_filters_map_from_env(self):
+        tuned = _load({
+            "INDEX_CROSS_CHOP_WINDOW_S": "30",
+            "INDEX_CROSS_MIN_EFFICIENCY_RATIO": "0.3",
+            "INDEX_CROSS_MIN_RANGE_PCT": "0.04",
+            "INDEX_CROSS_CHOP_MAX_CROSSES": "4",
+            "INDEX_CROSS_CHOP_COOLDOWN_S": "60",
+        })
+        self.assertEqual(tuned.engine.chop_window_s, 30.0)
+        self.assertAlmostEqual(tuned.engine.min_efficiency_ratio, 0.3)
+        self.assertAlmostEqual(tuned.engine.min_range_pct, 0.04)
+        self.assertEqual(tuned.engine.chop_max_crosses, 4)
+        self.assertEqual(tuned.engine.chop_cooldown_s, 60.0)
+
+    def test_sideways_mode_defaults_to_off_without_manual_env(self):
+        config = _load({})
+        self.assertEqual(config.engine.sideways_mode, "off")
+
+    def test_sideways_mode_defaults_to_manual_when_manual_env_present(self):
+        config = _load({"INDEX_CROSS_MIN_EFFICIENCY_RATIO": "0.3"})
+        self.assertEqual(config.engine.sideways_mode, "manual")
+
+    def test_sideways_mode_explicit_choices(self):
+        self.assertEqual(
+            _load({"INDEX_CROSS_SIDEWAYS_MODE": "off"}).engine.sideways_mode, "off"
+        )
+        self.assertEqual(
+            _load({"INDEX_CROSS_SIDEWAYS_MODE": "auto"}).engine.sideways_mode, "auto"
+        )
+        self.assertEqual(
+            _load({"INDEX_CROSS_SIDEWAYS_MODE": "manual"}).engine.sideways_mode, "manual"
+        )
+
+    def test_sideways_mode_invalid_value_is_refused(self):
+        with self.assertRaises(ConfigError):
+            _load({"INDEX_CROSS_SIDEWAYS_MODE": "sometimes"})
+
 
 if __name__ == "__main__":
     unittest.main()

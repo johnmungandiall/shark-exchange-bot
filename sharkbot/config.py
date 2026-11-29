@@ -290,6 +290,20 @@ def load_config(
     file_values = _load_dotenv(env_file or (PROJECT_ROOT / ".env"))
     env: dict[str, str] = {**file_values, **{k: v for k, v in os.environ.items() if v}}
 
+    sideways_mode_raw = (env.get("INDEX_CROSS_SIDEWAYS_MODE") or "").strip().lower()
+    if not sideways_mode_raw:
+        manual_active = (
+            _as_float(env, "INDEX_CROSS_MIN_EFFICIENCY_RATIO", 0.0) > 0
+            or _as_float(env, "INDEX_CROSS_MIN_RANGE_PCT", 0.0) > 0
+            or _as_int(env, "INDEX_CROSS_CHOP_MAX_CROSSES", 0) > 0
+        )
+        sideways_mode_raw = "manual" if manual_active else "off"
+    if sideways_mode_raw not in ("off", "auto", "manual"):
+        raise ConfigError(
+            "INDEX_CROSS_SIDEWAYS_MODE must be one of off/auto/manual, "
+            f"got {sideways_mode_raw!r}"
+        )
+
     engine = EngineParams(
         offset_pct=_as_float(env, "INDEX_CROSS_OFFSET_PCT", 0.05),
         trail_pct=_as_float(env, "INDEX_CROSS_TRAIL_PCT", 0.05),
@@ -306,6 +320,12 @@ def load_config(
         else 0.0,
         flip_on_opposite=_as_bool(env, "INDEX_CROSS_FLIP_ON_OPPOSITE_ENABLED", False),
         side_mode=SideMode.parse(env.get("INDEX_CROSS_SIDE_MODE", "both")),
+        sideways_mode=sideways_mode_raw,
+        chop_window_s=_as_float(env, "INDEX_CROSS_CHOP_WINDOW_S", 60.0),
+        min_efficiency_ratio=_as_float(env, "INDEX_CROSS_MIN_EFFICIENCY_RATIO", 0.0),
+        min_range_pct=_as_float(env, "INDEX_CROSS_MIN_RANGE_PCT", 0.0),
+        chop_max_crosses=_as_int(env, "INDEX_CROSS_CHOP_MAX_CROSSES", 0),
+        chop_cooldown_s=_as_float(env, "INDEX_CROSS_CHOP_COOLDOWN_S", 0.0),
     )
 
     fixed_qty_raw = env.get("FIXED_QUANTITY", "").strip()

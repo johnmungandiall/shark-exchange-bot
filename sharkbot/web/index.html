@@ -57,6 +57,7 @@
   .chip.live { background: #4a1d1d; color: var(--red); border-color: #7d2b2b; }
   .chip.run { background: #16351f; color: var(--green); border-color: #23552f; }
   .chip.stopped { background: #2c2c2c; color: var(--muted); border-color: #3a3a3a; }
+  .chip.chop { background: #3a2d0d; color: #e3b341; border-color: #57430f; }
   .spacer { flex: 1; }
   .btn-group { display: flex; gap: 8px; }
 
@@ -587,6 +588,7 @@
   <span id="runChip" class="chip stopped">stopped</span>
   <span id="symbolChip" class="chip" style="color:var(--muted)">SOLINR</span>
   <span id="connChip" class="chip stopped">connecting</span>
+  <span id="chopChip" class="chip stopped" style="display:none"></span>
   <span class="chip" id="walChip" title="Wallet">
     <span class="k">Bal</span> <span class="v mono" id="walBalance">—</span>
     <span aria-hidden="true"> · </span> <span class="k">W/draw</span> <span class="v mono" id="walWithdraw">—</span>
@@ -683,6 +685,7 @@
       <span class="k">Side</span><span class="v" id="side">flat</span>
       <span class="k">Ticks</span><span class="v mono" id="ticks">0</span>
       <span class="k">Last tick</span><span class="v mono" id="tickStatus">—</span>
+      <span class="k">Sideways</span><span class="v mono" id="sidewayStatus">—</span>
     </div>
     <p class="note" id="lineNote">Waiting for the first price tick…</p>
   </section>
@@ -877,6 +880,21 @@
         <button type="button" class="primary" id="btnApplyRounds">Apply auto rounds</button>
       </div>
     </div>
+
+    <div class="sgroup">
+      <h3>Sideways filter</h3>
+      <div class="modeToggle" id="sidewayModeToggle" role="group" aria-label="Sideways mode">
+        <button type="button" data-sideway-mode="off">Off</button>
+        <button type="button" data-sideway-mode="auto">Auto</button>
+        <button type="button" data-sideway-mode="manual" class="active">Manual</button>
+      </div>
+      <div id="sidewayModeReadout" class="note"></div>
+      <div id="sidewayFields" class="fgrid"></div>
+      <p class="note" id="sidewayNote">
+        Skips entries when the market is choppy (low trend efficiency, baseline
+        whipsaw) or dead-flat. All-zero values leave the filter off.
+      </p>
+    </div>
   </div>
 
   <div class="settings-foot">
@@ -1052,6 +1070,7 @@ function render(data) {
   $("btnResetPnl").disabled = live || busy;
   $("btnOpenSettings").disabled = busy;
   renderParams(data);
+  renderSideways(data);
   renderApiSettings(data);
   renderOrderSettings(data);
   renderRibbon(data);
@@ -1214,6 +1233,41 @@ function render(data) {
   setText("cfgTick", bot.tick_size === null || bot.tick_size === undefined
     ? "—" : bot.tick_size + " " + (bot.margin_asset || ""));
   setText("cfgPoll", (bot.poll_interval_s ?? "—") + "s");
+
+  /* sideways filter */
+  const sw = bot ? (bot.sideways || {}) : {};
+  const swEl = $("sidewayStatus");
+  const chopChip = $("chopChip");
+  const swModeLabel = sw.mode === "auto" ? "AUTO" : "MANUAL";
+  if (!sw.enabled) {
+    setText("sidewayStatus", "OFF");
+    if (swEl) swEl.classList.remove("neg");
+    if (chopChip) chopChip.style.display = "none";
+  } else if (sw.skipping) {
+    setText("sidewayStatus", swModeLabel + " · SKIP (" + (sw.reason || "?") + ")");
+    if (swEl) swEl.classList.add("neg");
+    const secs = sw.reason === "cooldown" && sw.cooldown_remaining_s != null
+      ? Math.round(sw.cooldown_remaining_s) : null;
+    if (chopChip) {
+      chopChip.textContent = secs !== null ? "CHOP " + secs + "s" : "CHOP SKIP";
+      chopChip.className = "chip chop";
+      chopChip.style.display = "";
+    }
+  } else {
+    let summary = swModeLabel + " · OK";
+    const bits = [];
+    if (sw.efficiency_ratio != null) {
+      const ratio = sw.efficiency_ratio.toFixed(2);
+      bits.push(sw.mode === "auto" && sw.eff_min_er != null
+        ? "ER " + ratio + " / " + sw.eff_min_er.toFixed(2)
+        : "ER " + ratio);
+    }
+    if (sw.crosses > 0) bits.push(sw.crosses + " crosses");
+    if (bits.length) summary += " (" + bits.join(", ") + ")";
+    setText("sidewayStatus", summary);
+    if (swEl) swEl.classList.remove("neg");
+    if (chopChip) chopChip.style.display = "none";
+  }
 
   renderLog(data.log || []);
 }
@@ -1719,12 +1773,60 @@ function openSettings() {
 
 $("btnOpenSettings").addEventListener("click", openSettings);
 $("btnCloseSettingsTop").addEventListener("click", () => $("settingsDialog").close());
-$("settingsDialog").addEventListener("close", () => showSettingsStatus("", ""));
+$("settingsDialog").addEventListener("close", () => {
+  pendingSidewayMode = null;
+  applySidewayModeUI();
+  showSettingsStatus("", "");
+});
 
 /* --------------------------------------------------------- strategy inputs */
 let paramSpecs = [];
 let paramsBuilt = false;
 const dirtyParams = new Set();
+const SIDEWAY_NAMES = new Set([
+  "chop_window_s", "min_efficiency_ratio", "min_range_pct",
+  "chop_max_crosses", "chop_cooldown_s",
+]);
+const SIDEWAY_MANUAL_THRESHOLDS = [
+  "min_efficiency_ratio", "min_range_pct",
+  "chop_max_crosses", "chop_cooldown_s",
+];
+let sidewaysBuilt = false;
+let sidewayMode = "manual";
+let pendingSidewayMode = null;
+
+function applySidewayModeUI() {
+  const mode = pendingSidewayMode || sidewayMode;
+  const toggle = $("sidewayModeToggle");
+  if (toggle) {
+    const buttons = toggle.querySelectorAll("button[data-sideway-mode]");
+    buttons.forEach((btn) => {
+      const on = btn.dataset.sidewayMode === mode;
+      btn.classList.toggle("active", on);
+    });
+  }
+  SIDEWAY_NAMES.forEach((name) => {
+    const input = $("p_" + name);
+    if (!input) return;
+    const disabled =
+      mode === "off" ||
+      (mode === "auto" && SIDEWAY_MANUAL_THRESHOLDS.includes(name));
+    input.disabled = disabled;
+  });
+  const readout = $("sidewayModeReadout");
+  const sw = currentState && currentState.bot ? currentState.bot.sideways : null;
+  if (mode === "auto") {
+    if (readout) {
+      readout.textContent = sw && sw.mode === "auto"
+        ? `Auto thresholds — ER ${Number(sw.eff_min_er).toFixed(2)} · Range ` +
+          `${Number(sw.eff_min_range_pct).toFixed(3)}% · ` +
+          `Crosses ${sw.eff_max_crosses} · Cooldown ${sw.eff_cooldown_s}s`
+        : "Click Apply to activate Auto thresholds.";
+    }
+  } else if (readout) {
+    readout.textContent = "";
+  }
+}
 
 function renderParams(data) {
   paramSpecs = data.tunables || [];
@@ -1732,7 +1834,9 @@ function renderParams(data) {
   const box = $("paramFields");
 
   if (!paramsBuilt && paramSpecs.length) {
-    box.innerHTML = paramSpecs.map((spec) => {
+    box.innerHTML = paramSpecs
+      .filter((spec) => !SIDEWAY_NAMES.has(spec.name))
+      .map((spec) => {
       const range = `allowed ${spec.min} to ${spec.max} ${escapeHtml(spec.unit)}`;
       return `<label class="pfield">` +
         `<span class="plabel">${escapeHtml(spec.label)} <em>(${escapeHtml(spec.unit)})</em></span>` +
@@ -1770,6 +1874,48 @@ function renderParams(data) {
   }
 }
 
+function renderSideways(data) {
+  const specs = paramSpecs.filter((spec) => SIDEWAY_NAMES.has(spec.name));
+  const values = data.params || {};
+  const box = $("sidewayFields");
+  if (!box) return;
+  if (!sidewaysBuilt && specs.length) {
+    box.innerHTML = specs.map((spec) => {
+      const range = `allowed ${spec.min} to ${spec.max} ${escapeHtml(spec.unit)}`;
+      return `<label class="pfield">` +
+        `<span class="plabel">${escapeHtml(spec.label)} <em>(${escapeHtml(spec.unit)})</em></span>` +
+        `<input type="number" id="p_${escapeHtml(spec.name)}" ` +
+        `step="${spec.step}" min="${spec.min}" max="${spec.max}" ` +
+        `inputmode="decimal" autocomplete="off">` +
+        `<span class="phelp">${escapeHtml(spec.help)} <br>${range}.</span>` +
+        `</label>`;
+    }).join("");
+    sidewaysBuilt = true;
+    box.querySelectorAll("input").forEach((el) => {
+      el.addEventListener("input", () =>
+        dirtyParams.add(el.id.replace(/^p_/, ""))
+      );
+    });
+  }
+  specs.forEach((spec) => {
+    const input = $("p_" + spec.name);
+    if (!input) return;
+    if (document.activeElement !== input && !dirtyParams.has(spec.name)) {
+      const value = values[spec.name];
+      input.value = (value === null || value === undefined) ? "" : value;
+    }
+  });
+  sidewayMode = values.sideways_mode || "manual";
+  applySidewayModeUI();
+}
+
+$("sidewayModeToggle").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("button[data-sideway-mode]");
+  if (!btn) return;
+  pendingSidewayMode = btn.dataset.sidewayMode;
+  applySidewayModeUI();
+});
+
 function collectParams() {
   const body = {};
   for (const spec of paramSpecs) {
@@ -1778,6 +1924,7 @@ function collectParams() {
     if (raw === "") return { error: spec.label };
     body[spec.name] = raw;
   }
+  body.sideways_mode = pendingSidewayMode || sidewayMode;
   return { body };
 }
 
@@ -2713,6 +2860,11 @@ $("btnApplySettings").addEventListener("click", async () => {
     ladder_settings: collected[2].body,
     symbol_settings: collected[3].body,
   }, () => {
+    if (pendingSidewayMode) {
+      sidewayMode = pendingSidewayMode;
+      pendingSidewayMode = null;
+      applySidewayModeUI();
+    }
     dirtyParams.clear();
     dirtyOrder.clear();
     dirtyLadder.clear();

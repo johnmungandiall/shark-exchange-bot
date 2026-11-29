@@ -129,7 +129,7 @@ class TunableValidationTests(unittest.TestCase):
 
     def test_params_dict_reports_only_editable_values(self):
         values = params_dict(self.base())
-        self.assertEqual(set(values), EDITABLE)
+        self.assertEqual(set(values), EDITABLE | {"sideways_mode"})
 
     def test_describe_mentions_the_effective_trailing_distance(self):
         text = describe_params(EngineParams(offset_pct=0.5, trail_pct=1.5))
@@ -329,6 +329,65 @@ class UiParamsEndpointTests(unittest.TestCase):
         self.assertIn("tunables", payload)
         self.assertIn("params", payload)
         self.assertIn("offset_pct", payload["params"])
+
+    def test_state_and_page_expose_sideways(self):
+        with urllib.request.urlopen(self.base + "/api/state", timeout=5) as response:
+            payload = json.loads(response.read())
+        names = {item["name"] for item in payload["tunables"]}
+        self.assertTrue(
+            {"min_efficiency_ratio", "min_range_pct", "chop_max_crosses",
+             "chop_cooldown_s", "chop_window_s"} <= names
+        )
+        with urllib.request.urlopen(self.base + "/", timeout=5) as response:
+            html = response.read().decode()
+        self.assertIn("Sideways filter", html)
+        self.assertIn('id="sidewayStatus"', html)
+        self.assertIn('id="chopChip"', html)
+
+    def test_posting_sideways_values_applies_and_enables_status(self):
+        self.assertTrue(self.service.start(live=False)["ok"])
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not self.service.running:
+            time.sleep(0.02)
+        self.assertTrue(self.service.running)
+
+        status, payload = self.post({
+            # offset is set workable too: with a live mark price the feasibility
+            # check would refuse the tiny 0.005% default band
+            "offset_pct": 0.9,
+            "min_efficiency_ratio": 0.3,
+            "chop_max_crosses": 4,
+        })
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"], payload.get("message"))
+
+        with urllib.request.urlopen(self.base + "/api/state", timeout=5) as response:
+            state = json.loads(response.read())
+        self.assertAlmostEqual(state["params"]["min_efficiency_ratio"], 0.3)
+        self.assertEqual(state["params"]["chop_max_crosses"], 4)
+        self.assertTrue(state["bot"]["sideways"]["enabled"])
+
+    def test_posting_sideways_mode_applies_via_api(self):
+        status, payload = self.post({"sideways_mode": "auto"})
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"], payload.get("message"))
+        self.assertEqual(self.service.config.engine.sideways_mode, "auto")
+        with urllib.request.urlopen(self.base + "/api/state", timeout=5) as response:
+            state = json.loads(response.read())
+        self.assertEqual(state["params"]["sideways_mode"], "auto")
+
+    def test_posting_sideways_mode_preserves_manual_fields(self):
+        self.assertTrue(
+            self.service.update_params(
+                {"min_efficiency_ratio": 0.3, "chop_max_crosses": 4}
+            )["ok"]
+        )
+        status, payload = self.post({"sideways_mode": "off"})
+        self.assertEqual(status, 200, payload)
+        engine = self.service.config.engine
+        self.assertEqual(engine.sideways_mode, "off")
+        self.assertAlmostEqual(engine.min_efficiency_ratio, 0.3)
+        self.assertEqual(engine.chop_max_crosses, 4)
 
     def test_posting_values_applies_them(self):
         status, payload = self.post({"offset_pct": 0.55, "trail_pct": 1.1})

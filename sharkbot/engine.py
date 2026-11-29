@@ -29,9 +29,10 @@ Rules implemented, one to one with the skill document:
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Sequence
 
 
 class Decision(str, Enum):
@@ -106,6 +107,15 @@ class EngineParams:
     exit_delay_s: float = 0.0
     flip_on_opposite: bool = False
     side_mode: SideMode = SideMode.BOTH
+    # --- sideways-market skip filters (0 = off, current behaviour) ---------
+    chop_window_s: float = 60.0
+    min_efficiency_ratio: float = 0.0
+    min_range_pct: float = 0.0
+    chop_max_crosses: int = 0
+    chop_cooldown_s: float = 0.0
+    # mode: "off" disables entirely (manual presets kept), "auto"
+    # self-calibrates from recent ticks, "manual" uses the fields above
+    sideways_mode: str = "manual"
 
     def validate(self) -> None:
         if not math.isfinite(self.offset_pct) or self.offset_pct <= 0:
@@ -124,6 +134,21 @@ class EngineParams:
             raise ValueError("entry_delay_s must be >= 0")
         if not math.isfinite(self.exit_delay_s) or self.exit_delay_s < 0:
             raise ValueError("exit_delay_s must be >= 0")
+        if not math.isfinite(self.chop_window_s) or self.chop_window_s < 1.0:
+            raise ValueError("chop_window_s must be a finite number >= 1")
+        if (
+            not math.isfinite(self.min_efficiency_ratio)
+            or not (0.0 <= self.min_efficiency_ratio <= 1.0)
+        ):
+            raise ValueError("min_efficiency_ratio must be a finite number in [0, 1]")
+        for name in ("min_range_pct", "chop_cooldown_s"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be a finite number >= 0")
+        if self.chop_max_crosses < 0:
+            raise ValueError("chop_max_crosses must be >= 0")
+        if self.sideways_mode not in ("off", "auto", "manual"):
+            raise ValueError("sideways_mode must be one of off/auto/manual")
 
 
 @dataclass
@@ -176,6 +201,14 @@ class IndexCrossEngine:
         self.entry_blocked = False
         self.flat_suppressed = False
         self.ticks = 0
+        self._ticks: deque[tuple[float, float]] = deque()
+        self._cross_times: deque[float] = deque()
+        self._last_base_sign = 0
+        self._chop_until = 0.0
+        self._range_samples: deque[tuple[float, float]] = deque(
+            maxlen=self._RANGE_SAMPLES_MAX
+        )
+        self._last_range_sample_at: float | None = None
 
     # ------------------------------------------------------------------ state
     def reset(self) -> None:
@@ -192,6 +225,12 @@ class IndexCrossEngine:
         self._pending_enter_side = None
         self._pending_exit = None
         self.last_decision = Decision.NONE
+        self._ticks.clear()
+        self._cross_times.clear()
+        self._last_base_sign = 0
+        self._chop_until = 0.0
+        self._range_samples.clear()
+        self._last_range_sample_at = None
 
     def seed(self, baseline: float, side: Side = Side.NONE, price: float | None = None) -> None:
         """Re-arm the line at a known price (restart after a target ladder)."""
@@ -199,6 +238,9 @@ class IndexCrossEngine:
             raise ValueError("baseline must be a positive finite price")
         anchor = float(price if _valid_price(price) else baseline)
         self.reset()
+        self._cross_times.clear()
+        self._last_base_sign = 0
+        self._chop_until = 0.0
         self.baseline = float(baseline)
         self.side = side
         self.highest = anchor
@@ -235,6 +277,273 @@ class IndexCrossEngine:
         """True while a square-off is in flight: bank no watermark."""
         self.flat_suppressed = suppressed
 
+    # ------------------------------------------------------- sideways filters
+    # Range samples are kept far longer than the filter window so auto mode can
+    # see the market's usual volatility (median over ~10 minutes).
+    _RANGE_SAMPLE_WINDOW_S = 600.0
+    _RANGE_SAMPLES_MAX = 512
+
+    def _record_tick(self, price: float, now: float) -> None:
+        """Keep a rolling (time, price) window and baseline-cross events."""
+        win = max(1.0, self.params.chop_window_s)
+        cutoff = now - win
+        self._ticks.append((now, price))
+        while self._ticks and self._ticks[0][0] < cutoff:
+            self._ticks.popleft()
+        if self.side is Side.NONE and self.baseline is not None:
+            sign = 1 if price > self.baseline else (-1 if price < self.baseline else 0)
+            if sign != 0:
+                if self._last_base_sign != 0 and sign != self._last_base_sign:
+                    self._cross_times.append(now)
+                self._last_base_sign = sign
+        while self._cross_times and self._cross_times[0] < cutoff:
+            self._cross_times.popleft()
+        self._sample_range(now)
+
+    def _sample_range(self, now: float) -> None:
+        """Record one high-low range sample per window length (rolling ~10 min)."""
+        win = max(1.0, self.params.chop_window_s)
+        if (
+            self._last_range_sample_at is not None
+            and now - self._last_range_sample_at < win
+        ):
+            return
+        if len(self._ticks) < 2:
+            return
+        prices = [px for _, px in self._ticks]
+        lo, hi = min(prices), max(prices)
+        if lo <= 0:
+            return
+        self._range_samples.append((now, (hi - lo) / lo * 100.0))
+        self._last_range_sample_at = now
+        old = now - self._RANGE_SAMPLE_WINDOW_S
+        while self._range_samples and self._range_samples[0][0] < old:
+            self._range_samples.popleft()
+
+    def _median_recent_range(self, now: float) -> float | None:
+        """Median high-low range % across fresh samples (None until 3+ exist)."""
+        old = now - self._RANGE_SAMPLE_WINDOW_S
+        samples = [rng for ts, rng in self._range_samples if ts >= old]
+        if len(samples) < 3:
+            return None
+        values = sorted(samples)
+        mid = len(values) // 2
+        if len(values) % 2:
+            return values[mid]
+        return (values[mid - 1] + values[mid]) / 2.0
+
+    def _thresholds(self, now: float) -> dict[str, float]:
+        """The thresholds the current mode actually uses (manual or auto)."""
+        p = self.params
+        if p.sideways_mode == "manual":
+            return {
+                "eff_min_er": p.min_efficiency_ratio,
+                "eff_min_range_pct": p.min_range_pct,
+                "eff_max_crosses": p.chop_max_crosses,
+                "eff_cooldown_s": p.chop_cooldown_s,
+            }
+        # auto: calibrate from the live window
+        win = max(1.0, p.chop_window_s)
+        cutoff = now - win
+        ticks = [item for item in self._ticks if item[0] >= cutoff]
+        steps = [
+            abs(ticks[i][1] - ticks[i - 1][1])
+            for i in range(1, len(ticks))
+            if abs(ticks[i][1] - ticks[i - 1][1]) > 0
+        ]
+        n = len(steps)
+        eff_min_er = min(0.65, max(0.18, 1.8 / math.sqrt(max(1, n))))
+        fallback_range = 2.5 * p.offset_pct
+        median = self._median_recent_range(now)
+        eff_min_range_pct = (
+            max(fallback_range, 0.5 * median) if median is not None else fallback_range
+        )
+        return {
+            "eff_min_er": eff_min_er,
+            "eff_min_range_pct": eff_min_range_pct,
+            "eff_max_crosses": 3,
+            "eff_cooldown_s": max(15.0, 0.5 * p.chop_window_s),
+        }
+
+    def _is_sideways(self, now: float) -> bool:
+        """True when the recent ticks look choppy/flat — new entries are skipped.
+
+        mode="off" never skips; mode="manual" keeps the historical field-driven
+        behaviour; mode="auto" calibrates its thresholds from the recent window.
+        """
+        p = self.params
+        if p.sideways_mode == "off":
+            return False
+        th = self._thresholds(now)
+        eff_min_er = th["eff_min_er"]
+        eff_min_range_pct = th["eff_min_range_pct"]
+        eff_max_crosses = th["eff_max_crosses"]
+        if p.sideways_mode == "manual" and (
+            eff_min_er <= 0 and eff_min_range_pct <= 0 and eff_max_crosses <= 0
+        ):
+            return False
+        if now < self._chop_until:
+            return True
+        # 1. whipsaw cross-frequency lockout
+        if eff_max_crosses > 0 and len(self._cross_times) >= eff_max_crosses:
+            if th["eff_cooldown_s"] > 0:
+                self._chop_until = now + th["eff_cooldown_s"]
+            return True
+        # the 5-tick warm-up only gates the ER / min-range filters
+        if eff_min_er <= 0 and eff_min_range_pct <= 0:
+            return False
+        if len(self._ticks) < 5:
+            return True  # window warm-up: not enough history to judge
+        # 2. Kaufman Efficiency Ratio: |net move| / total path
+        if eff_min_er > 0:
+            net = abs(self._ticks[-1][1] - self._ticks[0][1])
+            path = sum(
+                abs(self._ticks[i][1] - self._ticks[i - 1][1])
+                for i in range(1, len(self._ticks))
+            )
+            if path <= 0 or (net / path) < eff_min_er:
+                return True
+        # 3. minimum range: dead-flat markets are unreadable
+        if eff_min_range_pct > 0:
+            prices = [px for _, px in self._ticks]
+            lo, hi = min(prices), max(prices)
+            if lo <= 0 or ((hi - lo) / lo * 100.0) < eff_min_range_pct:
+                return True
+        return False
+
+    def preload_ticks(self, ticks: Sequence[tuple[float, float]]) -> None:
+        """Seed ``_ticks`` and range history from a recent-trades snapshot.
+
+        Never touches ``baseline``/``side`` — the line still forms from live
+        ticks; only the sideways-filter history is warmed up.
+        """
+        win = max(1.0, self.params.chop_window_s)
+        loaded: list[tuple[float, float]] = []
+        for t, px in ticks:
+            try:
+                tm, val = float(t), float(px)
+            except (TypeError, ValueError):
+                continue
+            if _valid_price(val) and math.isfinite(tm):
+                loaded.append((tm, val))
+        if not loaded:
+            return
+        ordered = sorted(loaded, key=lambda item: item[0])
+        newest = ordered[-1][0]
+        cutoff = newest - win
+        self._ticks.extend(item for item in ordered if item[0] >= cutoff)
+
+        # slice the series into window-length buckets; one range sample per bucket
+        self._range_samples.clear()
+        bucket_start = ordered[0][0]
+        bucket: list[float] = []
+        prev = ordered[0][0]
+
+        def flush(bucket_end: float) -> None:
+            if len(bucket) >= 2:
+                lo, hi = min(bucket), max(bucket)
+                if lo > 0:
+                    mid = (bucket_start + bucket_end) / 2.0
+                    self._range_samples.append((mid, (hi - lo) / lo * 100.0))
+
+        for tm, px in ordered:
+            if tm >= bucket_start + win:
+                flush(prev)
+                bucket_start = tm
+                bucket = []
+            bucket.append(px)
+            prev = tm
+        flush(newest)
+        if self._range_samples:
+            self._last_range_sample_at = self._range_samples[-1][0]
+
+    def sideways_status(self, now: float) -> dict[str, Any]:
+        """Read-only live diagnosis of the sideways-skip filters for the dashboard.
+
+        Mirrors ``_is_sideways`` but never mutates guard state (no cooldown
+        arming, no warm-up side effects).  Stale ticks/crosses outside the
+        configured window are ignored.
+        """
+        p = self.params
+        cutoff = now - max(1.0, p.chop_window_s)
+        ticks = [item for item in self._ticks if item[0] >= cutoff]
+        cross_times = [ts for ts in self._cross_times if ts >= cutoff]
+        crosses = len(cross_times)
+        cooldown_left = (
+            max(0.0, self._chop_until - now) if self._chop_until > 0 else 0.0
+        )
+
+        mode = p.sideways_mode
+        if mode == "off":
+            enabled = False
+            eff_min_er = eff_min_range_pct = 0.0
+            eff_max_crosses = 0
+            eff_cooldown_s = 0.0
+        else:
+            th = self._thresholds(now)
+            eff_min_er = th["eff_min_er"]
+            eff_min_range_pct = th["eff_min_range_pct"]
+            eff_max_crosses = th["eff_max_crosses"]
+            eff_cooldown_s = th["eff_cooldown_s"]
+            enabled = (
+                mode == "auto"
+                or eff_min_er > 0
+                or eff_min_range_pct > 0
+                or eff_max_crosses > 0
+            )
+
+        efficiency_ratio: float | None = None
+        range_pct: float | None = None
+        if len(ticks) >= 2:
+            net = abs(ticks[-1][1] - ticks[0][1])
+            path = sum(
+                abs(ticks[i][1] - ticks[i - 1][1])
+                for i in range(1, len(ticks))
+            )
+            if path > 0:
+                efficiency_ratio = net / path
+        if ticks:
+            lo = min(px for _, px in ticks)
+            hi = max(px for _, px in ticks)
+            if lo > 0:
+                range_pct = (hi - lo) / lo * 100.0
+
+        reason: str | None = None
+        if enabled:
+            if now < self._chop_until:
+                reason = "cooldown"
+            elif eff_max_crosses > 0 and crosses >= eff_max_crosses:
+                reason = "crosses"
+            elif eff_min_er <= 0 and eff_min_range_pct <= 0:
+                reason = None
+            elif len(ticks) < 5:
+                reason = "warmup"
+            elif eff_min_er > 0 and (
+                efficiency_ratio is None or efficiency_ratio < eff_min_er
+            ):
+                reason = "low_er"
+            elif eff_min_range_pct > 0 and (
+                range_pct is None or range_pct < eff_min_range_pct
+            ):
+                reason = "low_range"
+
+        return {
+            "mode": mode,
+            "enabled": enabled,
+            "skipping": reason is not None,
+            "reason": reason,
+            "efficiency_ratio": (
+                round(efficiency_ratio, 6) if efficiency_ratio is not None else None
+            ),
+            "range_pct": round(range_pct, 4) if range_pct is not None else None,
+            "crosses": crosses,
+            "cooldown_remaining_s": round(cooldown_left, 1),
+            "eff_min_er": round(eff_min_er, 6),
+            "eff_min_range_pct": round(eff_min_range_pct, 4),
+            "eff_max_crosses": int(eff_max_crosses),
+            "eff_cooldown_s": round(eff_cooldown_s, 1),
+        }
+
     @property
     def above(self) -> float | None:
         if self.baseline is None:
@@ -260,6 +569,9 @@ class IndexCrossEngine:
 
         if not math.isfinite(now):
             return Decision.NONE
+
+        # keep the sideways-filter window warm on every tick, across trades
+        self._record_tick(price, now)
 
         # -- entry blocked: the line must not even form (IV-warmup rule) ---
         if self.entry_blocked and self.side is Side.NONE:
@@ -308,6 +620,9 @@ class IndexCrossEngine:
 
     # ---------------------------------------------------------------- flat
     def _decide_flat(self, price: float, now: float, above: float, below: float) -> Decision:
+        if self._is_sideways(now):
+            self._clear_arm()
+            return Decision.NONE
         params = self.params
         if self._pending_enter is not None and self._pending_enter_side is not None:
             side = self._pending_enter_side
@@ -440,6 +755,8 @@ class IndexCrossEngine:
         self.lowest = price
         self.lowest_flat = price
         self.distinct = 0
+        self._cross_times.clear()
+        self._last_base_sign = 0
         self._clear_arm()
 
     def _zone_timed_out(self, now: float) -> bool:

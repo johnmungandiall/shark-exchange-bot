@@ -406,6 +406,35 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(result.error, "feed")
         self.assertIsNone(bot.engine.baseline)
 
+    def test_snapshot_carries_sideways_status(self):
+        bot, feed, clock, broker, _ = build(self.tmp)
+        bot.bootstrap()
+        snap = bot.snapshot()
+        self.assertIn("sideways", snap)
+        self.assertIn("enabled", snap["sideways"])
+        self.assertIn("skipping", snap["sideways"])
+        self.assertIn("reason", snap["sideways"])
+
+    def test_snapshot_carries_sideways_mode_and_thresholds(self):
+        from dataclasses import replace
+
+        bot, feed, clock, broker, _ = build(self.tmp)
+        bot.engine.params = replace(bot.engine.params, sideways_mode="auto")
+        bot.bootstrap()
+        snap = bot.snapshot()
+        self.assertEqual(snap["sideways"]["mode"], "auto")
+        self.assertIn("eff_min_er", snap["sideways"])
+        self.assertIn("eff_min_range_pct", snap["sideways"])
+        self.assertIn("eff_max_crosses", snap["sideways"])
+
+    def test_bootstrap_backfill_skips_without_client_history_endpoint(self):
+        from dataclasses import replace
+
+        bot, feed, clock, broker, client = build(self.tmp)
+        bot.engine.params = replace(bot.engine.params, sideways_mode="auto")
+        bot.bootstrap()  # must not raise; client exposes no kline/recent_trades
+        self.assertEqual(len(bot.engine._ticks), 0)
+
     def test_describe_reports_the_mode(self):
         bot, _, _, _, _ = build(self.tmp)
         described = bot.describe()

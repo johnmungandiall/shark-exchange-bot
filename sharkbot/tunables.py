@@ -99,6 +99,69 @@ TUNABLES: tuple[Tunable, ...] = (
             "can ever fire."
         ),
     ),
+    Tunable(
+        name="chop_window_s",
+        label="Sideways window",
+        unit="s",
+        minimum=1.0,
+        maximum=86400.0,
+        step=1.0,
+        help=(
+            "How many seconds of recent ticks are judged for sideways chop. "
+            "Only matters when one of the sideways filters is on."
+        ),
+    ),
+    Tunable(
+        name="min_efficiency_ratio",
+        label="Min trend efficiency",
+        unit="ratio",
+        minimum=0.0,
+        maximum=1.0,
+        step=0.01,
+        help=(
+            "Kaufman Efficiency Ratio |net move| / total path over the window. "
+            "Below this value the market counts as choppy and entries are "
+            "skipped. 0 disables the filter."
+        ),
+    ),
+    Tunable(
+        name="min_range_pct",
+        label="Min range",
+        unit="%",
+        minimum=0.0,
+        maximum=100.0,
+        step=0.001,
+        help=(
+            "High-low range over the window, in percent of price, below which "
+            "the market is treated as dead-flat and entries are skipped. "
+            "0 disables the filter."
+        ),
+    ),
+    Tunable(
+        name="chop_max_crosses",
+        label="Chop max crosses",
+        unit="crosses",
+        minimum=0,
+        maximum=1000,
+        step=1,
+        is_int=True,
+        help=(
+            "Baseline crossings within the window at or above which the market "
+            "is treated as whipsawing. 0 disables the filter."
+        ),
+    ),
+    Tunable(
+        name="chop_cooldown_s",
+        label="Chop cooldown",
+        unit="s",
+        minimum=0.0,
+        maximum=86400.0,
+        step=1.0,
+        help=(
+            "How long entries stay locked after a chop is detected. "
+            "0 locks until the crossing window clears."
+        ),
+    ),
 )
 
 _BY_NAME: dict[str, Tunable] = {spec.name: spec for spec in TUNABLES}
@@ -122,8 +185,10 @@ def tunables_view() -> list[dict[str, Any]]:
 
 
 def params_dict(params: EngineParams) -> dict[str, Any]:
-    """Just the editable values of ``params``."""
-    return {spec.name: getattr(params, spec.name) for spec in TUNABLES}
+    """Just the editable values of ``params`` (including the sideways mode)."""
+    out = {spec.name: getattr(params, spec.name) for spec in TUNABLES}
+    out["sideways_mode"] = params.sideways_mode
+    return out
 
 
 def _coerce(spec: Tunable, raw: object) -> float | int:
@@ -174,7 +239,12 @@ def apply_tunables(
     if not updates:
         raise ValueError("no strategy input values were sent")
 
-    unknown = sorted(name for name in updates if name not in _BY_NAME)
+    mode_raw = updates.get("sideways_mode")
+    if mode_raw is not None and not isinstance(mode_raw, str):
+        raise ValueError("sideways_mode must be one of off/auto/manual")
+    rest = {k: v for k, v in updates.items() if k != "sideways_mode"}
+
+    unknown = sorted(name for name in rest if name not in _BY_NAME)
     if unknown:
         raise ValueError(
             "unknown strategy input(s): "
@@ -183,8 +253,13 @@ def apply_tunables(
             + ", ".join(_BY_NAME)
         )
 
-    coerced = {name: _coerce(_BY_NAME[name], raw) for name, raw in updates.items()}
+    coerced = {name: _coerce(_BY_NAME[name], raw) for name, raw in rest.items()}
     candidate = dataclasses.replace(params, **coerced)
+    if mode_raw is not None:
+        mode = mode_raw.strip().lower()
+        if mode not in ("off", "auto", "manual"):
+            raise ValueError("sideways_mode must be one of off/auto/manual")
+        candidate = dataclasses.replace(candidate, sideways_mode=mode)
     candidate.validate()
     assert_feasible(candidate, price=price, tick=tick)
     return candidate

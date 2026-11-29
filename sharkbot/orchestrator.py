@@ -143,6 +143,7 @@ class Orchestrator:
         self.broker.ensure_preferences()
         self._load_contract_resolution()
         self._apply_saved_params()
+        self._maybe_preload_sideways_history()
         if self.state.engine.baseline is not None:
             self.engine.restore(self.state.engine)
             LOGGER.info(
@@ -184,6 +185,58 @@ class Orchestrator:
             self.state.believed_quantity = position.quantity
             self._cache_position(position)
         self._save(force=True)
+
+    def _maybe_preload_sideways_history(self) -> None:
+        """Backfill recent tick history for the sideways filters when possible.
+
+        Uses a market-history endpoint if the client exposes one.  The current
+        exchange client has NO kline / recent-trades / candle endpoint (only
+        order and closed-position history), so backfill is skipped with a clear
+        message and the filters warm up live instead.
+        """
+        eng = self.engine
+        p = eng.params
+        active = (
+            p.sideways_mode == "auto"
+            or (
+                p.sideways_mode == "manual"
+                and (
+                    p.min_efficiency_ratio > 0
+                    or p.min_range_pct > 0
+                    or p.chop_max_crosses > 0
+                )
+            )
+        )
+        if not active:
+            return
+        source = None
+        for name in ("recent_trades", "kline", "klines", "candles", "candle"):
+            fn = getattr(self.client, name, None)
+            if callable(fn):
+                source = fn
+                break
+        if source is None:
+            LOGGER.info(
+                "sideways filters active (%s) but the client exposes no "
+                "market-history endpoint (kline/recent-trades) — skipping "
+                "history backfill; the filters warm up live",
+                p.sideways_mode,
+            )
+            return
+        try:
+            raw = source(self.config.symbol)  # best-effort probe
+        except Exception as exc:  # noqa: BLE001 - never fail startup
+            LOGGER.warning("sideways history backfill unavailable: %s", exc)
+            return
+        ticks = [
+            (t, px)
+            for t, px in raw
+            if isinstance(t, (int, float)) and isinstance(px, (int, float))
+        ]
+        if not ticks:
+            return
+        eng.preload_ticks(ticks)
+        LOGGER.info("preloaded %d historical ticks for the sideways filters", len(ticks))
 
     def _load_contract_resolution(self) -> None:
         """Learn the smallest price step this contract can make."""
@@ -1126,6 +1179,7 @@ class Orchestrator:
                 ),
             },
             "params": params_dict(self.engine.params),
+            "sideways": self.engine.sideways_status(self.clock()),
             "tick_size": self._tick_size,
             "price_precision": self._price_precision,
             "feasibility": self.feasibility(),
