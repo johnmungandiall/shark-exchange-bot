@@ -460,6 +460,24 @@
   }
   .pfield select:disabled { opacity: .5; }
   .pfield input:disabled { opacity: .5; }
+  /* quick-tune sliders sit inline beside the number input for the same
+     setting; the number stays authoritative (it may hold a value beyond the
+     slider's practical range) while the slider is the fast drag handle */
+  .pfield .pslider-row {
+    display: flex; align-items: center; gap: 10px;
+  }
+  .pfield input[type="range"] {
+    flex: 1 1 auto; min-width: 0;
+    height: 26px; margin: 0;
+    accent-color: var(--blue);
+    background: transparent; cursor: pointer;
+  }
+  .pfield input[type="range"]:disabled {
+    opacity: .35; cursor: not-allowed;
+  }
+  .pfield .pslider-row input[type="number"] {
+    flex: 0 0 96px; width: 96px;
+  }
   .phelp {
     display: block;
     color: #6b7684;
@@ -889,6 +907,7 @@
         <button type="button" data-sideway-mode="manual" class="active">Manual</button>
       </div>
       <div id="sidewayModeReadout" class="note"></div>
+      <div id="sidewayLiveHint" class="note"></div>
       <div id="sidewayFields" class="fgrid"></div>
       <p class="note" id="sidewayNote">
         Skips entries when the market is choppy (low trend efficiency, baseline
@@ -1791,6 +1810,17 @@ const SIDEWAY_MANUAL_THRESHOLDS = [
   "min_efficiency_ratio", "min_range_pct",
   "chop_max_crosses", "chop_cooldown_s",
 ];
+/* Practical drag ranges — deliberately NOT bound to the backend validation
+   bounds (e.g. chop_window_s caps at 86400), so the thumb stays usable.
+   The number input remains authoritative and may hold any valid value;
+   typing above the slider max just parks the thumb at its end. */
+const SIDEWAY_SLIDER_RANGES = {
+  chop_window_s:        { min: 10,   max: 600,  step: 5 },
+  min_efficiency_ratio: { min: 0,    max: 0.8, step: 0.02 },
+  min_range_pct:        { min: 0,    max: 1.0, step: 0.01 },
+  chop_max_crosses:     { min: 0,    max: 20,   step: 1 },
+  chop_cooldown_s:      { min: 0,    max: 300,  step: 5 },
+};
 let sidewaysBuilt = false;
 let sidewayMode = "manual";
 let pendingSidewayMode = null;
@@ -1806,12 +1836,13 @@ function applySidewayModeUI() {
     });
   }
   SIDEWAY_NAMES.forEach((name) => {
-    const input = $("p_" + name);
-    if (!input) return;
     const disabled =
       mode === "off" ||
       (mode === "auto" && SIDEWAY_MANUAL_THRESHOLDS.includes(name));
-    input.disabled = disabled;
+    const input = $("p_" + name);
+    const slider = $("s_" + name);
+    if (input) input.disabled = disabled;
+    if (slider) slider.disabled = disabled;
   });
   const readout = $("sidewayModeReadout");
   const sw = currentState && currentState.bot ? currentState.bot.sideways : null;
@@ -1874,6 +1905,17 @@ function renderParams(data) {
   }
 }
 
+function syncSliderFromNumber(name) {
+  const slider = $("s_" + name);
+  const input = $("p_" + name);
+  if (!slider || !input) return;
+  const value = Number(input.value);
+  if (!isFinite(value)) return;
+  const r = SIDEWAY_SLIDER_RANGES[name];
+  if (!r) return;
+  slider.value = Math.min(r.max, Math.max(r.min, value));
+}
+
 function renderSideways(data) {
   const specs = paramSpecs.filter((spec) => SIDEWAY_NAMES.has(spec.name));
   const values = data.params || {};
@@ -1882,29 +1924,70 @@ function renderSideways(data) {
   if (!sidewaysBuilt && specs.length) {
     box.innerHTML = specs.map((spec) => {
       const range = `allowed ${spec.min} to ${spec.max} ${escapeHtml(spec.unit)}`;
+      const slider = SIDEWAY_SLIDER_RANGES[spec.name];
+      const sliderInput = slider
+        ? `<input type="range" id="s_${escapeHtml(spec.name)}" ` +
+          `min="${slider.min}" max="${slider.max}" step="${slider.step}">`
+        : "";
       return `<label class="pfield">` +
         `<span class="plabel">${escapeHtml(spec.label)} <em>(${escapeHtml(spec.unit)})</em></span>` +
+        `<span class="pslider-row">` + sliderInput +
         `<input type="number" id="p_${escapeHtml(spec.name)}" ` +
         `step="${spec.step}" min="${spec.min}" max="${spec.max}" ` +
         `inputmode="decimal" autocomplete="off">` +
+        `</span>` +
         `<span class="phelp">${escapeHtml(spec.help)} <br>${range}.</span>` +
         `</label>`;
     }).join("");
     sidewaysBuilt = true;
     box.querySelectorAll("input").forEach((el) => {
-      el.addEventListener("input", () =>
-        dirtyParams.add(el.id.replace(/^p_/, ""))
-      );
+      el.addEventListener("input", () => {
+        const isSlider = el.type === "range";
+        const name = el.id.replace(/^(p|s)_/, "");
+        if (isSlider) {
+          const input = $("p_" + name);
+          if (input) input.value = el.value;
+        } else {
+          syncSliderFromNumber(name);
+        }
+        dirtyParams.add(name);
+      });
     });
   }
   specs.forEach((spec) => {
     const input = $("p_" + spec.name);
+    const slider = $("s_" + spec.name);
     if (!input) return;
-    if (document.activeElement !== input && !dirtyParams.has(spec.name)) {
+    if (
+      document.activeElement !== input &&
+      document.activeElement !== slider &&
+      !dirtyParams.has(spec.name)
+    ) {
       const value = values[spec.name];
       input.value = (value === null || value === undefined) ? "" : value;
+      syncSliderFromNumber(spec.name);
     }
   });
+  const hint = $("sidewayLiveHint");
+  if (hint) {
+    const running = !!data.running;
+    const sw = running && data.bot ? data.bot.sideways : null;
+    if (sw && (sw.efficiency_ratio != null || sw.crosses != null)) {
+      const bits = [];
+      if (sw.efficiency_ratio != null) {
+        bits.push("ER " + Number(sw.efficiency_ratio).toFixed(2));
+      }
+      if (sw.range_pct != null) {
+        bits.push("Range " + Number(sw.range_pct).toFixed(2) + "%");
+      }
+      if (sw.crosses != null) {
+        bits.push("Crosses " + sw.crosses);
+      }
+      hint.textContent = "Now: " + bits.join(" · ");
+    } else {
+      hint.textContent = "";
+    }
+  }
   sidewayMode = values.sideways_mode || "manual";
   applySidewayModeUI();
 }

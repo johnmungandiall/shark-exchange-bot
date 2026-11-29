@@ -344,6 +344,17 @@ class UiParamsEndpointTests(unittest.TestCase):
         self.assertIn('id="sidewayStatus"', html)
         self.assertIn('id="chopChip"', html)
 
+    def test_the_page_has_sideways_sliders(self):
+        with urllib.request.urlopen(self.base + "/", timeout=5) as response:
+            html = response.read().decode()
+        # sliders are built by renderSideways() from the tunables spec, so the
+        # served page must carry the generator, the practical-range table and
+        # the number->slider sync hook
+        self.assertIn("SIDEWAY_SLIDER_RANGES", html)
+        self.assertIn('id="s_${escapeHtml(spec.name)}"', html)
+        self.assertIn('type="range"', html)
+        self.assertIn("syncSliderFromNumber", html)
+
     def test_posting_sideways_values_applies_and_enables_status(self):
         self.assertTrue(self.service.start(live=False)["ok"])
         deadline = time.time() + 5.0
