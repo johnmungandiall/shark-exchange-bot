@@ -39,6 +39,7 @@ from .tunables import (
 )
 
 from collections import deque
+from .chartlog import ChartLog
 from .perf_log import PerfLog, settings_snapshot
 
 LOGGER = logging.getLogger("sharkbot.orchestrator")
@@ -84,6 +85,7 @@ class Orchestrator:
         log: Callable[[str], None] = LOGGER.info,
         live: bool | None = None,
         perf_log: Any | None = None,
+        chart_log: Any | None = None,
     ) -> None:
         self.config = config
         self.client = client
@@ -102,6 +104,7 @@ class Orchestrator:
         # mode we report, never the config default
         self.live = config.live if live is None else live
         self.perf_log = perf_log or PerfLog(enabled=False)
+        self._chart_log = chart_log or ChartLog(enabled=False)
         # per-session perf-log bookkeeping
         self._open_at: float | None = None
         self._realised_at_entry: float | None = None
@@ -134,6 +137,17 @@ class Orchestrator:
         self._mark_price: float | None = None
         # bounded tick history for the dashboard chart (age + count capped)
         self._chart_ticks: deque = deque(maxlen=self.CHART_MAX_TICKS)
+        # seed the live ring from the persisted log so a restart does not leave
+        # the live chart empty (best-effort; never blocks startup)
+        try:
+            if self._chart_log.enabled:
+                _now = self.clock()
+                for _tick in self._chart_log.read_range(
+                    _now - self.CHART_RETENTION_S, _now
+                ):
+                    self._chart_ticks.append(_tick)
+        except Exception:  # noqa: BLE001
+            pass
 
         # --- cooperative control + telemetry (used by the web UI) ---------
         self._stop_requested = False
@@ -1565,35 +1579,100 @@ class Orchestrator:
                 self.engine.below,
             )
         )
+        self._chart_log.write_tick(
+            now, price, self.engine.above, self.engine.baseline, self.engine.below
+        )
 
     def chart_series(
-        self, window_s: int = 7200, max_points: int | None = None
+        self,
+        window_s: int = 7200,
+        max_points: int | None = None,
+        offset_s: int = 0,
+        end_s: float | None = None,
+        bucket_s: float = 0.0,
     ) -> list[dict[str, Any]]:
         """Downsampled chart history for the dashboard.
 
-        Returns at most ``max_points`` evenly spaced points inside the last
-        ``window_s`` seconds (first and last always included).  Cheap: one
-        filter pass + a stride slice — safe to call on every /api/state poll.
+        The visible window ends at ``end_s`` when given (absolute epoch — a
+        stable anchor while paging), otherwise ``now - offset_s`` (offset_s=0
+        is the live tail).  ``bucket_s`` > 0 aggregates raw ticks into
+        server-side OHLC bars (open/high/low/close) instead of stride-slicing,
+        so historical highs/lows survive downsampling.  First and last points
+        are always included; cheap enough for every /api/state poll.
         """
         limit = self.CHART_DEFAULT_MAX_POINTS if max_points is None else max_points
         if limit <= 0:
             return []
-        cutoff = self.clock() - max(0, window_s)
-        # snapshot under a list copy: the bot thread appends to the deque
-        # between cycles, so HTTP reads must never iterate a moving container
-        snapshot = list(self._chart_ticks)
-        ticks = [t for t in snapshot if t[0] >= cutoff]
-        n = len(ticks)
-        if not n:
+        now = self.clock()
+        if end_s is None:
+            end = now - max(0, int(offset_s))
+        else:
+            end = float(end_s)
+        start = end - max(0, int(window_s))
+        if end_s is None and offset_s <= 0:
+            # live tail: the fast in-memory ring
+            snapshot = list(self._chart_ticks)
+            ticks = [t for t in snapshot if t[0] >= start]
+        else:
+            ticks = self._chart_log.read_range(start, end)
+            if not ticks:
+                # fall back to the in-memory ring while the range is still held
+                snapshot = list(self._chart_ticks)
+                ticks = [t for t in snapshot if start <= t[0] <= end]
+        if not ticks:
             return []
-        step = (n + limit - 1) // limit if n > limit else 1
-        picked = ticks[::step]
-        last = ticks[-1]
-        if picked[-1][0] != last[0]:
-            if len(picked) >= limit:
-                picked[-1] = last
-            else:
-                picked.append(last)
+        if bucket_s > 0:
+            return self._ohlc_buckets(ticks, bucket_s, limit)
+        return self._sample_with_gaps(ticks, limit)
+
+    @staticmethod
+    def _sample_with_gaps(ticks, limit):
+        """Stride-sample, splitting the series at large gaps.
+
+        A break is emitted (price=None) when consecutive ticks are farther apart
+        than 5x the median interval (min 2s) — this keeps a restart or feed
+        outage from drawing a straight line across the downtime.
+        """
+        if not ticks:
+            return []
+        diffs = [
+            b[0] - a[0]
+            for a, b in zip(ticks, ticks[1:])
+            if b[0] > a[0]
+        ]
+        threshold = 2.0
+        if diffs:
+            diffs.sort()
+            median = diffs[len(diffs) // 2]
+            threshold = max(2.0, 5.0 * median)
+        segments: list[list] = []
+        current: list = []
+        prev = None
+        for tick in ticks:
+            if prev is not None and tick[0] - prev[0] > threshold:
+                segments.append(current)
+                current = []
+            current.append(tick)
+            prev = tick
+        if current:
+            segments.append(current)
+        total = sum(len(s) for s in segments) or 1
+        out: list[tuple] = []
+        for idx, seg in enumerate(segments):
+            if idx and out:
+                mid = (out[-1][0] + seg[0][0]) / 2.0
+                out.append((mid, None, None, None, None))  # break marker
+            budget = max(1, round(limit * len(seg) / total))
+            n = len(seg)
+            step = (n + budget - 1) // budget if n > budget else 1
+            picked = seg[::step]
+            last = seg[-1]
+            if picked[-1][0] != last[0]:
+                if len(picked) >= budget:
+                    picked[-1] = last
+                else:
+                    picked.append(last)
+            out.extend(picked)
         return [
             {
                 "t": round(t, 3),
@@ -1602,8 +1681,56 @@ class Orchestrator:
                 "baseline": baseline,
                 "below": below,
             }
-            for t, price, above, baseline, below in picked
+            for t, price, above, baseline, below in out
         ]
+
+    @staticmethod
+    def _ohlc_buckets(ticks, bucket_s, limit):
+        """Aggregate raw ticks into OHLC bars (t = bucket start, seconds)."""
+        buckets: dict[int, dict[str, float | None]] = {}
+        order: list[int] = []
+        for t, price, above, baseline, below in ticks:
+            b = int(t // bucket_s) * int(bucket_s)
+            bar = buckets.get(b)
+            if bar is None:
+                buckets[b] = bar = {
+                    "open": price,
+                    "high": price,
+                    "low": price,
+                    "close": price,
+                    "above": above,
+                    "baseline": baseline,
+                    "below": below,
+                }
+                order.append(b)
+            else:
+                if price > bar["high"]:
+                    bar["high"] = price
+                if price < bar["low"]:
+                    bar["low"] = price
+                bar["close"] = price
+                if above is not None:
+                    bar["above"] = above
+                if baseline is not None:
+                    bar["baseline"] = baseline
+                if below is not None:
+                    bar["below"] = below
+        out = [{**buckets[b], "t": float(b)} for b in order]
+        if len(out) > limit:
+            step = (len(out) + limit - 1) // limit
+            out = out[::step]
+            if out[-1]["t"] != order[-1]:
+                if len(out) >= limit:
+                    out[-1] = {**buckets[order[-1]], "t": float(order[-1])}
+                else:
+                    out.append({**buckets[order[-1]], "t": float(order[-1])})
+        return out
+
+    def chart_earliest(self) -> float | None:
+        """Oldest tick available to the chart (memory ring or persisted log)."""
+        if self._chart_ticks:
+            return self._chart_ticks[0][0]
+        return self._chart_log.earliest_t()
 
     def snapshot(self) -> dict[str, Any]:
         """A complete, side-effect-free view for the dashboard.

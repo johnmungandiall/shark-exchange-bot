@@ -23,6 +23,8 @@ from typing import Any, Callable
 from .config import BotConfig, PROJECT_ROOT
 from .feed import PriceFeed, SocketPriceFeed
 from .guards import TargetLadder
+from .chartlog import ChartLog
+import atexit
 from .perf_log import PerfLog, settings_snapshot
 from .orchestrator import Orchestrator
 from .ordersettings import apply_to_config, order_settings_view, validate_order_updates
@@ -108,6 +110,12 @@ class BotService:
     ) -> None:
         self.config = config
         self.perf_log = PerfLog.from_env(default_dir=PROJECT_ROOT / "logs")
+        self.chart_log = ChartLog.from_env(default_dir=PROJECT_ROOT / "logs")
+        # daemon flusher keeps buffered chart ticks from sitting idle; closed
+        # on stop and at process exit so the last up-to-1s of ticks survive
+        self._chart_flush_stop = threading.Event()
+        self._chart_flush_thread: threading.Thread | None = None
+        atexit.register(self._close_chart_log)
         self._builder = builder
         self._guards_factory = guards_factory
         self.log_handler = log_handler
@@ -363,6 +371,7 @@ class BotService:
                     clock=self._clock,
                     live=want_live,
                     perf_log=self.perf_log,
+                    chart_log=self.chart_log,
                 )
             except Exception as exc:  # noqa: BLE001 - reported to the dashboard
                 self.last_start_error = f"{type(exc).__name__}: {exc}"
@@ -381,10 +390,33 @@ class BotService:
             )
             self._thread = thread
             thread.start()
+            if self.chart_log.enabled:
+                self._chart_flush_stop.clear()
+                self._chart_flush_thread = threading.Thread(
+                    target=self._chart_flush_loop,
+                    name="sharkbot-chartflush",
+                    daemon=True,
+                )
+                self._chart_flush_thread.start()
 
         mode = "LIVE" if want_live else "PAPER"
         LOGGER.info("bot started in %s mode from the dashboard", mode)
         return {"ok": True, "message": f"started in {mode} mode"}
+
+    def _chart_flush_loop(self) -> None:
+        """Flush buffered chart ticks about once a second until stopped."""
+        while not self._chart_flush_stop.wait(1.0):
+            self.chart_log.flush()
+
+    def _close_chart_log(self) -> None:
+        """Stop the flusher and close the chart log (idempotent, never raises)."""
+        self._chart_flush_stop.set()
+        thread = self._chart_flush_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+            self._chart_flush_thread = None
+        self.chart_log.close()
+        self.perf_log.close()
 
     def _run_loop(self, orchestrator: Orchestrator) -> None:
         try:
@@ -406,8 +438,10 @@ class BotService:
         orchestrator = self._orchestrator
         thread = self._thread
         if orchestrator is None or thread is None:
+            self._close_chart_log()
             return {"ok": True, "message": "the bot is not running"}
         if not thread.is_alive():
+            self._close_chart_log()
             return {"ok": True, "message": "the bot is not running"}
         orchestrator.request_stop(square_off=square_off)
         # a square-off waits for the exchange to settle the book and retries with
@@ -423,6 +457,7 @@ class BotService:
                     f"{self._join_timeout:.0f}s — check the log"
                 ),
             }
+        self._close_chart_log()
         LOGGER.info("bot stopped from the dashboard")
         outcome = None
         if square_off:
@@ -1124,7 +1159,13 @@ class BotService:
 
     # ---------------------------------------------------------------- views
     def snapshot(
-        self, *, log_limit: int = 80, chart_window: int | None = None
+        self,
+        *,
+        log_limit: int = 80,
+        chart_window: int | None = None,
+        chart_offset_s: int = 0,
+        chart_end: float | None = None,
+        chart_bucket_s: float = 0.0,
     ) -> dict[str, Any]:
         orchestrator = self._orchestrator
         payload: dict[str, Any] = {
@@ -1162,8 +1203,12 @@ class BotService:
             payload["bot"] = orchestrator.snapshot()
             if chart_window is not None:
                 payload["bot"]["chart"] = orchestrator.chart_series(
-                    window_s=chart_window
+                    window_s=chart_window,
+                    offset_s=chart_offset_s,
+                    end_s=chart_end,
+                    bucket_s=chart_bucket_s,
                 )
+                payload["bot"]["chart_earliest"] = orchestrator.chart_earliest()
             if payload["bot"].get("price") is not None:
                 self.last_known_price = payload["bot"]["price"]
             if payload["bot"].get("tick_size") is not None:

@@ -22,6 +22,18 @@ from typing import Any
 
 from .service import BotService, MemoryLogHandler
 
+
+def _query_int(
+    query: dict[str, list[str]], key: str, default: int | None, maximum: int
+) -> int | None:
+    """Parse one int query param with a default and a hard cap."""
+    raw = query.get(key, [""])[0]
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(0, min(value, maximum))
+
 LOGGER = logging.getLogger("sharkbot.ui")
 
 DEFAULT_HOST = "127.0.0.1"
@@ -108,8 +120,19 @@ class UiServer:
             pass
 
     # ----------------------------------------------------------- operations
-    def do_state(self, chart_window: int | None = None) -> dict[str, Any]:
-        return self.service.snapshot(chart_window=chart_window)
+    def do_state(
+        self,
+        chart_window: int | None = None,
+        chart_offset_s: int = 0,
+        chart_end: float | None = None,
+        chart_bucket_s: float = 0.0,
+    ) -> dict[str, Any]:
+        return self.service.snapshot(
+            chart_window=chart_window,
+            chart_offset_s=chart_offset_s,
+            chart_end=chart_end,
+            chart_bucket_s=chart_bucket_s,
+        )
 
     def export_settings(self) -> dict[str, Any]:
         """The complete settings document for the export endpoint."""
@@ -293,16 +316,28 @@ def _make_handler(ui: UiServer):
                 self._send_page()
                 return
             if path == "/api/state":
-                chart_window = None
+                from urllib.parse import parse_qs
+
                 query = self.path.split("?", 1)[1] if "?" in self.path else ""
-                for part in query.split("&"):
-                    if part.startswith("chart_window="):
-                        try:
-                            chart_window = max(0, int(part[len("chart_window="):]))
-                        except ValueError:
-                            chart_window = None
-                        break
-                self._send_json(ui.do_state(chart_window=chart_window))
+                q = parse_qs(query)
+                chart_window = _query_int(q, "chart_window", None, 7 * 86400)
+                chart_offset_s = _query_int(q, "chart_offset_s", 0, 30 * 86400)
+                chart_bucket_s = _query_int(q, "chart_bucket_s", 0, 86400)
+                chart_end = None
+                raw_end = q.get("chart_end", [""])[0]
+                if raw_end:
+                    try:
+                        chart_end = max(0.0, float(raw_end))
+                    except ValueError:
+                        chart_end = None
+                self._send_json(
+                    ui.do_state(
+                        chart_window=chart_window,
+                        chart_offset_s=chart_offset_s,
+                        chart_end=chart_end,
+                        chart_bucket_s=chart_bucket_s,
+                    )
+                )
                 return
             if path == "/api/health":
                 self._send_json({"ok": True, "running": ui.service.running})

@@ -25,6 +25,7 @@ from sharkbot.guards import (
     TradingWindow,
 )
 from sharkbot.orchestrator import Orchestrator
+from sharkbot.chartlog import ChartLog
 from sharkbot.paper import PaperBroker
 from sharkbot.state import StateStore
 
@@ -98,7 +99,7 @@ class FakeClient:
         return {"ok": True}
 
 
-def build(tmp: Path, *, price: float = 1000.0, live: bool = False, ladder=None, window=None, perf_log=None):
+def build(tmp: Path, *, price: float = 1000.0, live: bool = False, ladder=None, window=None, perf_log=None, chart_log=None):
     clock = Clock()
     feed = FakeFeed(clock)
     client = FakeClient()
@@ -155,6 +156,7 @@ def build(tmp: Path, *, price: float = 1000.0, live: bool = False, ladder=None, 
         sleep=lambda _s: None,
         log=lambda _m: None,
         perf_log=perf_log,
+        chart_log=chart_log,
     )
     return orchestrator, feed, clock, broker, client
 
@@ -725,6 +727,112 @@ class ChartSeriesTests(unittest.TestCase):
         series = bot.chart_series(window_s=60)
         baselines = [p["baseline"] for p in series]
         self.assertTrue(all(b is not None for b in baselines))
+
+
+class ChartHistoryOffsetTests(unittest.TestCase):
+    """Offset-based chart history: persisted log reads + memory fallback."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_offset_reads_persisted_log_ticks(self):
+        log = ChartLog(enabled=True, directory=self.tmp)
+        self.addCleanup(log.close)
+        bot, feed, clock, _broker, _ = build(self.tmp, chart_log=log)
+        feed.push(1000.0)
+        bot.cycle()
+        clock.advance(60)
+        feed.push(1001.0)
+        bot.cycle()
+        # window [now-350, now-50] holds only the first tick
+        series = bot.chart_series(window_s=300, offset_s=50)
+        self.assertEqual([p["price"] for p in series], [1000.0])
+
+    def test_offset_falls_back_to_memory_when_no_log(self):
+        bot, feed, clock, _broker, _ = build(self.tmp)  # chart_log disabled
+        feed.push(1000.0)
+        bot.cycle()
+        clock.advance(60)
+        feed.push(1001.0)
+        bot.cycle()
+        series = bot.chart_series(window_s=300, offset_s=50)
+        self.assertEqual([p["price"] for p in series], [1000.0])
+
+    def test_offset_beyond_recorded_history_is_empty(self):
+        bot, feed, clock, _broker, _ = build(self.tmp)
+        feed.push(1000.0)
+        bot.cycle()
+        self.assertEqual(bot.chart_series(window_s=300, offset_s=99999), [])
+
+    def test_seeded_ring_from_log_at_startup(self):
+        log = ChartLog(enabled=True, directory=self.tmp)
+        self.addCleanup(log.close)
+        t0 = 1_700_000_000.0
+        log.write_tick(t0 - 500, 1000.0, None, None, None)
+        log.write_tick(t0 - 400, 1001.0, None, None, None)
+        bot, feed, clock, _broker, _ = build(self.tmp, chart_log=log)
+        # no cycles have run — the ring was seeded from the log at startup
+        series = bot.chart_series(window_s=600)
+        self.assertEqual([p["price"] for p in series], [1000.0, 1001.0])
+
+    def test_ohlc_buckets_returned_when_requested(self):
+        bot, feed, clock, _broker, _ = build(self.tmp)
+        feed.push(1000.0, 1002.0, 1001.0, 1005.0)
+        for _i in range(4):
+            clock.advance(1.0)
+            bot.cycle()
+        bars = bot.chart_series(window_s=120, bucket_s=30)
+        self.assertTrue(bars)
+        self.assertIn("open", bars[0])
+        self.assertIn("high", bars[0])
+        self.assertEqual(bars[0]["open"], 1000.0)
+        self.assertEqual(bars[0]["high"], 1005.0)
+        self.assertEqual(bars[0]["low"], 1000.0)
+        self.assertEqual(bars[0]["close"], 1005.0)
+
+    def test_chart_earliest_reflects_ring_or_log(self):
+        log = ChartLog(enabled=True, directory=self.tmp)
+        self.addCleanup(log.close)
+        t0 = 1_700_000_000.0
+        log.write_tick(t0 - 900, 1000.0, None, None, None)
+        bot, feed, clock, _broker, _ = build(self.tmp, chart_log=log)
+        # the oldest known tick is the seeded log tick, not the ring's newest
+        self.assertEqual(bot.chart_earliest(), t0 - 900)
+        feed.push(1000.0)
+        bot.cycle()
+        # a new cycle does not discard the older seeded tick
+        self.assertEqual(bot.chart_earliest(), t0 - 900)
+
+    def test_ohlc_buckets_from_persisted_log(self):
+        log = ChartLog(enabled=True, directory=self.tmp)
+        self.addCleanup(log.close)
+        t0 = 1_700_000_000.0
+        # older than the 2h ring retention -> only the log can serve it
+        base = t0 - 8900
+        for i, price in enumerate([1000.0, 1002.0, 1001.0, 1005.0]):
+            log.write_tick(base + i, price, None, None, None)
+        bot, feed, clock, _broker, _ = build(self.tmp, chart_log=log)
+        bars = bot.chart_series(window_s=120, end_s=t0 - 8800, bucket_s=30)
+        self.assertTrue(bars)
+        self.assertEqual(bars[0]["open"], 1000.0)
+        self.assertEqual(bars[0]["high"], 1005.0)
+        self.assertEqual(bars[0]["low"], 1000.0)
+        self.assertEqual(bars[0]["close"], 1005.0)
+
+    def test_series_breaks_at_large_gap(self):
+        log = ChartLog(enabled=True, directory=self.tmp)
+        self.addCleanup(log.close)
+        t0 = 1_700_000_000.0
+        for i, price in enumerate([1000.0, 1001.0]):
+            log.write_tick(t0 - 500 + i, price, None, None, None)
+        for i, price in enumerate([1010.0, 1011.0]):
+            log.write_tick(t0 - 100 + i, price, None, None, None)
+        bot, feed, clock, _broker, _ = build(self.tmp, chart_log=log)
+        series = bot.chart_series(window_s=600)
+        prices = [p["price"] for p in series]
+        self.assertIn(None, prices)  # break marker separates the two clusters
 
 
 if __name__ == "__main__":
