@@ -378,6 +378,15 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(result.action, "ladder-restart")
         self.assertIsNone(broker.open_position())
 
+    def test_sync_ladder_rung_recalibrates_from_the_current_book(self):
+        ladder = TargetLadder(enabled=True, step=200.0, max_gap_enabled=False)
+        bot, feed, clock, broker, _ = build(self.tmp, ladder=ladder)
+        bot.bootstrap()
+        ladder.rung = 105.71  # stale from an earlier step/PnL
+        bot.sync_ladder_rung()
+        self.assertEqual(ladder.rung, 200.0)
+        self.assertEqual(bot.state.ladders_rung, 200.0)
+
     def test_state_survives_a_restart(self):
         bot, feed, clock, broker, _ = build(self.tmp)
         bot.bootstrap()

@@ -877,6 +877,29 @@ class Orchestrator:
         self.log(f"strategy inputs updated: {describe_params(params)}")
         return params_dict(params)
 
+    def sync_ladder_rung(self) -> float | None:
+        """Re-arm the live rung from today's money in hand (settings applied).
+
+        Called by the service after ladder settings are re-applied while the
+        loop runs: the rung is re-derived from the CURRENT book, so the new
+        step takes effect immediately instead of lingering as a stale level.
+        Uses the cached position/last price — no network call on the UI thread.
+        """
+        ladder = self.guards.ladder
+        if not ladder.enabled:
+            return ladder.rung
+        position = self._cached_position_obj
+        unrealised = (
+            None if position is None else self._position_pnl(position, self._mark_price)
+        )
+        total = self.realised_pnl + (unrealised or 0.0)
+        before = ladder.rung
+        ladder.resync(total)
+        if ladder.rung != before:
+            self.state.ladders_rung = ladder.rung
+            self._save(force=True)
+        return ladder.rung
+
     def request_stop(self, *, square_off: bool = False) -> None:
         """Ask the loop to finish the current cycle and exit (thread-safe).
 

@@ -488,6 +488,43 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(service.update_ladder_settings({"step": 200.0})["ok"])
         self.assertEqual(service.config.ladder_step, 200.0)
 
+    def test_update_ladder_settings_recalibrates_the_saved_rung_when_stopped(self):
+        service = make_service(self.tmp)
+        from sharkbot.state import StateStore
+
+        store = StateStore(service.config.state_file)
+        state = store.load()
+        state.realised_pnl = 0.0
+        state.ladders_rung = 105.71  # stale from an earlier session
+        store.save(state)
+
+        result = service.update_ladder_settings({
+            "enabled": True, "step": 200.0, "max_gap_enabled": False,
+            "max_gap": 0.0, "seed_ticks": 3,
+        })
+        self.assertTrue(result["ok"], result.get("message"))
+        saved = StateStore(service.config.state_file).load()
+        self.assertEqual(saved.ladders_rung, 200.0)
+
+    def test_update_ladder_settings_recalibrates_the_live_rung_while_running(self):
+        service = make_service(self.tmp)
+        self.addCleanup(service.stop)
+        self.assertTrue(service.start(live=False)["ok"])
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not service.running:
+            time.sleep(0.02)
+        self.assertTrue(service.running)
+
+        ladder = service.orchestrator.guards.ladder
+        ladder.rung = 105.71  # stale level from an earlier step/PnL
+        result = service.update_ladder_settings({
+            "enabled": True, "step": 200.0, "max_gap_enabled": False,
+            "max_gap": 0.0, "seed_ticks": 3,
+        })
+        self.assertTrue(result["ok"], result.get("message"))
+        total = service.snapshot()["bot"]["total_pnl"]
+        self.assertAlmostEqual(ladder.rung, total + 200.0, delta=5.0)
+
     def test_update_round_settings_applies_and_persists(self):
         service = make_service(self.tmp)
         result = service.update_round_settings(

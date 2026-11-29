@@ -257,6 +257,32 @@ class TargetLadder:
             self.rung = float(pnl) + self.step
         return self.rung
 
+    def resync(self, pnl: float | None) -> float | None:
+        """Re-derive the next rung from the CURRENT money in hand + step.
+
+        Used when ladder settings are re-applied while the bot runs (or for
+        the next start): the old rung was armed under a previous step/PnL and
+        must not linger.  Same guardrails as arming — disabled, unusable step,
+        or unreadable PnL leave the rung untouched.
+        """
+        if not self.enabled or not math.isfinite(self.step) or self.step <= 0:
+            return self.rung
+        if not _readable(pnl):
+            return self.rung
+        base = float(pnl)
+        nxt = base + self.step
+        if not math.isfinite(nxt) or nxt <= base:
+            return self.rung
+        self.rung = nxt
+        self.cap_gap(base)
+        LOGGER.info(
+            "target ladder: next rung re-synced to %.2f (money in hand %.2f + step %.0f)",
+            self.rung,
+            base,
+            self.step,
+        )
+        return self.rung
+
     def cap_gap(self, pnl: float | None) -> float | None:
         """Pull the rung down so it never sits more than ``max_gap`` above the
         money in hand.

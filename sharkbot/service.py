@@ -22,6 +22,7 @@ from typing import Any, Callable
 
 from .config import BotConfig
 from .feed import PriceFeed, SocketPriceFeed
+from .guards import TargetLadder
 from .orchestrator import Orchestrator
 from .ordersettings import apply_to_config, order_settings_view, validate_order_updates
 from .laddersettings import (
@@ -572,6 +573,7 @@ class BotService:
 
         # a live round may only be capped by a fresh ladder: nudge the guard too
         orchestrator = self._orchestrator
+        rung_note = None
         if self.running and orchestrator is not None:
             guards = getattr(orchestrator, "guards", None)
             ladder = getattr(guards, "ladder", None)
@@ -581,18 +583,42 @@ class BotService:
                 ladder.max_gap_enabled = values["max_gap_enabled"]
                 ladder.max_gap = values["max_gap"]
                 ladder.seed_ticks = values["seed_ticks"]
+            # re-derive the live rung from today's book: the new step must take
+            # effect now, not linger as a level armed under an older one
+            try:
+                resynced = orchestrator.sync_ladder_rung()
+                if resynced is not None:
+                    rung_note = f"next rung recalculated to {resynced:.2f}"
+            except Exception as exc:  # noqa: BLE001 - never crash the dashboard
+                LOGGER.warning("could not re-sync the ladder rung: %s", exc)
 
         store = StateStore(self.config.state_file)
         state = store.load()
         state.ladder_params = values
+        if not self.running:
+            # also re-derive the SAVED rung so a later start resumes on the new
+            # step instead of a stale persisted level from an earlier session
+            try:
+                probe = TargetLadder(
+                    enabled=values["enabled"],
+                    step=values["step"],
+                    max_gap_enabled=values["max_gap_enabled"],
+                    max_gap=values["max_gap"],
+                )
+                state.ladders_rung = probe.resync(state.realised_pnl)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("could not re-sync the saved ladder rung: %s", exc)
         try:
             store.save(state)
         except OSError as exc:
             return {"ok": False, "message": f"could not save the ladder settings: {exc}"}
         LOGGER.info("ladder settings updated: %s", values)
+        message = "applied — the ladder uses them from the next rung"
+        if rung_note:
+            message += f"; {rung_note}"
         return {
             "ok": True,
-            "message": "applied — the ladder uses them from the next rung",
+            "message": message,
             "ladder_settings": values,
         }
 

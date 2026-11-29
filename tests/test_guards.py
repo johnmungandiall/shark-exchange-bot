@@ -289,6 +289,30 @@ class TargetLadderTests(unittest.TestCase):
             self.assertIsNone(ladder.ensure_started(junk), msg=repr(junk))
         self.assertIsNone(ladder.rung)
 
+    def test_resync_recalibrates_the_rung_to_money_plus_step(self):
+        ladder = TargetLadder(enabled=True, step=200.0, max_gap_enabled=False)
+        ladder.ensure_started(0.0)
+        self.assertEqual(ladder.rung, 200.0)
+        # a stale rung from an earlier step/PnL is replaced by money + step
+        ladder.rung = 105.71
+        self.assertEqual(ladder.resync(0.0), 200.0)
+        self.assertEqual(ladder.resync(-94.29), 105.71)
+        self.assertEqual(ladder.resync(500.0), 700.0)
+
+    def test_resync_applies_the_ceiling(self):
+        ladder = TargetLadder(enabled=True, step=900.0, max_gap_enabled=True, max_gap=500.0)
+        ladder.ensure_started(0.0)
+        self.assertEqual(ladder.resync(1000.0), 1500.0)  # 1900 -> ceiling
+
+    def test_resync_is_a_noop_when_disabled_or_unreadable(self):
+        off = TargetLadder(enabled=False, step=200.0)
+        off.rung = 105.71
+        self.assertEqual(off.resync(0.0), 105.71)
+        good = TargetLadder(enabled=True, step=200.0)
+        good.rung = 105.71
+        for junk in (None, float("nan"), "abc"):
+            self.assertEqual(good.resync(junk), 105.71, msg=repr(junk))
+
     def test_disabled_ladder_does_nothing(self):
         ladder = TargetLadder(enabled=False, step=200.0)
         self.assertIsNone(ladder.ensure_started(0.0))
