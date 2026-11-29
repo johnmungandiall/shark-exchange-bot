@@ -108,8 +108,8 @@ class UiServer:
             pass
 
     # ----------------------------------------------------------- operations
-    def do_state(self) -> dict[str, Any]:
-        return self.service.snapshot()
+    def do_state(self, chart_window: int | None = None) -> dict[str, Any]:
+        return self.service.snapshot(chart_window=chart_window)
 
     def export_settings(self) -> dict[str, Any]:
         """The complete settings document for the export endpoint."""
@@ -293,7 +293,16 @@ def _make_handler(ui: UiServer):
                 self._send_page()
                 return
             if path == "/api/state":
-                self._send_json(ui.do_state())
+                chart_window = None
+                query = self.path.split("?", 1)[1] if "?" in self.path else ""
+                for part in query.split("&"):
+                    if part.startswith("chart_window="):
+                        try:
+                            chart_window = max(0, int(part[len("chart_window="):]))
+                        except ValueError:
+                            chart_window = None
+                        break
+                self._send_json(ui.do_state(chart_window=chart_window))
                 return
             if path == "/api/health":
                 self._send_json({"ok": True, "running": ui.service.running})

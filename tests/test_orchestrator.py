@@ -635,5 +635,97 @@ class StateStoreTests(unittest.TestCase):
             self.assertEqual(state.realised_pnl, 0.0)
 
 
+class ChartSeriesTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_empty_before_any_tick(self):
+        bot, _feed, _clock, _broker, _ = build(self.tmp)
+        self.assertEqual(bot.chart_series(window_s=300), [])
+
+    def test_records_every_cycle_with_levels(self):
+        bot, feed, clock, _broker, _ = build(self.tmp)
+        feed.push(1000.0, 1001.0, 1002.0)
+        bot.cycle()
+        clock.advance(1.5)
+        bot.cycle()
+        clock.advance(1.5)
+        bot.cycle()
+        series = bot.chart_series(window_s=300)
+        self.assertEqual(len(series), 3)
+        self.assertEqual([p["price"] for p in series], [1000.0, 1001.0, 1002.0])
+        for p in series:
+            self.assertIn("t", p)
+            self.assertIn("above", p)
+            self.assertIn("baseline", p)
+            self.assertIn("below", p)
+        times = [p["t"] for p in series]
+        self.assertEqual(times, sorted(times))
+
+    def test_window_filters_out_old_ticks(self):
+        bot, feed, clock, _broker, _ = build(self.tmp)
+        feed.push(1000.0)
+        bot.cycle()
+        clock.advance(400)
+        feed.push(1001.0)
+        bot.cycle()
+        series = bot.chart_series(window_s=300)
+        self.assertEqual(len(series), 1)
+        self.assertEqual(series[0]["price"], 1001.0)
+
+    def test_downsamples_to_max_points_and_keeps_edges(self):
+        bot, feed, clock, _broker, _ = build(self.tmp)
+        prices = [1000.0 + i * 0.01 for i in range(2000)]
+        feed.push(*prices)
+        for _i in range(2000):
+            clock.advance(1.0)
+            bot.cycle()
+        series = bot.chart_series(window_s=7200, max_points=600)
+        self.assertLessEqual(len(series), 600)
+        self.assertEqual(series[0]["price"], prices[0])
+        self.assertEqual(series[-1]["price"], prices[-1])
+        times = [p["t"] for p in series]
+        self.assertEqual(times, sorted(times))
+
+    def test_retention_is_bounded_by_age(self):
+        bot, feed, clock, _broker, _ = build(self.tmp)
+        feed.push(1000.0)
+        bot.cycle()
+        self.assertEqual(len(bot._chart_ticks), 1)  # noqa: SLF001
+        clock.advance(3 * 3600)
+        feed.push(1001.0)
+        bot.cycle()
+        self.assertEqual(len(bot._chart_ticks), 1)  # noqa: SLF001
+        self.assertEqual(bot._chart_ticks[0][1], 1001.0)  # noqa: SLF001
+
+    def test_downsamples_at_exactly_limit_when_stride_misses_last(self):
+        # 1200 ticks with a 600-point cap used to return 601 points (stride
+        # sampling misses the newest tick, which was then appended)
+        bot, feed, clock, _broker, _ = build(self.tmp)
+        prices = [1000.0 + i * 0.01 for i in range(1200)]
+        feed.push(*prices)
+        for _i in range(1200):
+            clock.advance(1.0)
+            bot.cycle()
+        series = bot.chart_series(window_s=7200, max_points=600)
+        self.assertLessEqual(len(series), 600)
+        self.assertEqual(series[0]["price"], prices[0])
+        self.assertEqual(series[-1]["price"], prices[-1])
+
+    def test_baseline_is_recorded_once_the_line_forms(self):
+        bot, feed, clock, _broker, _ = build(self.tmp)
+        # seed_ticks=1 -> the first distinct tick anchors the Base Line, so
+        # every recorded tick must carry a non-None baseline
+        feed.push(1000.0, 1001.0, 1002.0)
+        for _i in range(3):
+            clock.advance(1.0)
+            bot.cycle()
+        series = bot.chart_series(window_s=60)
+        baselines = [p["baseline"] for p in series]
+        self.assertTrue(all(b is not None for b in baselines))
+
+
 if __name__ == "__main__":
     unittest.main()

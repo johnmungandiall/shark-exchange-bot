@@ -132,6 +132,8 @@ class Orchestrator:
         self._schedule_logged: int | None = None
         self._halted_reason: str | None = None
         self._mark_price: float | None = None
+        # bounded tick history for the dashboard chart (age + count capped)
+        self._chart_ticks: deque = deque(maxlen=self.CHART_MAX_TICKS)
 
         # --- cooperative control + telemetry (used by the web UI) ---------
         self._stop_requested = False
@@ -470,6 +472,7 @@ class Orchestrator:
             self.engine.set_flat_suppressed(False)
 
         self._drain_telemetry(price, now)
+        self._record_chart_tick(now, price)
         self._save()
         return result
 
@@ -1532,6 +1535,75 @@ class Orchestrator:
                 move = -move
             view["unrealised_pnl"] = round(move * notional, 2)
         return view
+
+    # -------------------------------------------------------- chart history
+    CHART_RETENTION_S = 7200
+    CHART_MAX_TICKS = 20000
+    CHART_DEFAULT_MAX_POINTS = 600
+
+    def _record_chart_tick(self, now: float, price: float) -> None:
+        """Keep a bounded price history for the dashboard chart.
+
+        Stores the latest price plus the strategy levels visible at that moment
+        (upper/lower breakout, baseline), so every timeframe can overlay the
+        same lines over history without extra queries.  Retention is bounded by
+        age (2h) and maxlen, so memory stays flat; eviction is O(1) via
+        ``popleft``.
+        """
+        if not (price > 0):
+            return
+        ticks = self._chart_ticks
+        cutoff = now - self.CHART_RETENTION_S
+        while ticks and ticks[0][0] < cutoff:
+            ticks.popleft()
+        ticks.append(
+            (
+                now,
+                price,
+                self.engine.above,
+                self.engine.baseline,
+                self.engine.below,
+            )
+        )
+
+    def chart_series(
+        self, window_s: int = 7200, max_points: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Downsampled chart history for the dashboard.
+
+        Returns at most ``max_points`` evenly spaced points inside the last
+        ``window_s`` seconds (first and last always included).  Cheap: one
+        filter pass + a stride slice — safe to call on every /api/state poll.
+        """
+        limit = self.CHART_DEFAULT_MAX_POINTS if max_points is None else max_points
+        if limit <= 0:
+            return []
+        cutoff = self.clock() - max(0, window_s)
+        # snapshot under a list copy: the bot thread appends to the deque
+        # between cycles, so HTTP reads must never iterate a moving container
+        snapshot = list(self._chart_ticks)
+        ticks = [t for t in snapshot if t[0] >= cutoff]
+        n = len(ticks)
+        if not n:
+            return []
+        step = (n + limit - 1) // limit if n > limit else 1
+        picked = ticks[::step]
+        last = ticks[-1]
+        if picked[-1][0] != last[0]:
+            if len(picked) >= limit:
+                picked[-1] = last
+            else:
+                picked.append(last)
+        return [
+            {
+                "t": round(t, 3),
+                "price": price,
+                "above": above,
+                "baseline": baseline,
+                "below": below,
+            }
+            for t, price, above, baseline, below in picked
+        ]
 
     def snapshot(self) -> dict[str, Any]:
         """A complete, side-effect-free view for the dashboard.

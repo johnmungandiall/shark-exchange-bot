@@ -503,6 +503,16 @@
     margin-right: 6px;
   }
   .chart-legend b { color: var(--text); font-weight: 600; }
+  .chart-head {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; flex-wrap: wrap; margin-bottom: 10px;
+  }
+  .chart-head h2 { margin: 0; }
+  .chart-controls {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+  .chart-controls .modeToggle button { padding: 4px 9px; font-size: 11px; }
+  .chart-span { font-size: 11px; color: var(--muted); white-space: nowrap; }
   .chart-wrap {
     border: 1px solid var(--line);
     border-radius: 8px;
@@ -709,7 +719,24 @@
   </section>
 
   <section class="wide" style="order:5">
-    <h2>Live chart</h2>
+    <div class="chart-head">
+      <h2>Live chart</h2>
+      <div class="chart-controls">
+        <div class="modeToggle" id="chartTimeframe" role="group" aria-label="Chart timeframe">
+          <button type="button" data-chart-timeframe="1m">1m</button>
+          <button type="button" data-chart-timeframe="5m" class="active">5m</button>
+          <button type="button" data-chart-timeframe="15m">15m</button>
+          <button type="button" data-chart-timeframe="30m">30m</button>
+          <button type="button" data-chart-timeframe="1h">1h</button>
+          <button type="button" data-chart-timeframe="All">All</button>
+        </div>
+        <div class="modeToggle" id="chartStyle" role="group" aria-label="Chart style">
+          <button type="button" data-chart-style="line" class="active">Line</button>
+          <button type="button" data-chart-style="candles">Candles</button>
+        </div>
+        <span class="chart-span" id="chartSpan"></span>
+      </div>
+    </div>
     <div class="chart-legend" id="chartLegend"></div>
     <div class="chart-wrap">
       <canvas id="priceChart"></canvas>
@@ -1162,7 +1189,23 @@ function render(data) {
   setText("lineNote", lineNote);
 
   updateLegend(bot);
-  if (running) pushChartPoint(bot);
+  const serverChart = bot && Array.isArray(bot.chart) ? bot.chart : null;
+  if (serverChart) {
+    chartHistory.length = 0;
+    for (const p of serverChart) {
+      chartHistory.push({
+        t: Number(p.t) * 1000,  // backend sends seconds; the chart stores ms
+        price: Number(p.price),
+        above: numOrNull(p.above),
+        baseline: numOrNull(p.baseline),
+        below: numOrNull(p.below),
+      });
+    }
+    updateChartSpan();
+    drawChart();
+  } else if (running) {
+    pushChartPoint(bot);
+  }
 
   /* P&L */
   setText("totalPnl", fmtMoney(bot.total_pnl, true), cls(bot.total_pnl));
@@ -1317,6 +1360,14 @@ function renderLog(entries) {
 /* ------------------------------------------------------------ live chart */
 const CHART_HEIGHT = 280;
 const CHART_MAX_POINTS = 600;  // ~15 minutes at the 1.5 s poll rate
+const CHART_WINDOW_S = {
+  "1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "All": 7200
+};
+const CHART_BUCKET_S = { "1m": 5, "5m": 15, "15m": 30, "30m": 60, "1h": 120 };
+let chartTimeframe = localStorage.getItem("chart.timeframe") || "5m";
+let chartStyle = localStorage.getItem("chart.style") || "line";
+if (!(chartTimeframe in CHART_WINDOW_S)) chartTimeframe = "5m";
+if (chartStyle !== "line" && chartStyle !== "candles") chartStyle = "line";
 const chartHistory = [];
 let chartCtx = null;
 let chartCanvas = null;
@@ -1328,6 +1379,7 @@ function cssVar(name) {
 }
 
 function initChart() {
+  syncChartControls();
   chartCanvas = $("priceChart");
   if (!chartCanvas || !chartCanvas.parentElement) return;
   chartCtx = chartCanvas.getContext("2d");
@@ -1426,17 +1478,12 @@ function pushChartPoint(bot) {
   const price = Number(bot.price);
   if (!Number.isFinite(price) || price <= 0) return;
   const eng = bot.engine || {};
-  const pick = (v) => {
-    if (v === null || v === undefined || v === "") return null;
-    const n = Number(v);
-    return Number.isFinite(n) ? n : null;
-  };
   chartHistory.push({
     t: Date.now(),
     price,
-    above: pick(eng.above),
-    baseline: pick(eng.baseline),
-    below: pick(eng.below),
+    above: numOrNull(eng.above),
+    baseline: numOrNull(eng.baseline),
+    below: numOrNull(eng.below),
   });
   if (chartHistory.length > CHART_MAX_POINTS) chartHistory.shift();
   drawChart();
@@ -1447,6 +1494,189 @@ function fmtClock(ts) {
   const p = (x) => String(x).padStart(2, "0");
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
+
+function numOrNull(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function chartBucketSeconds() {
+  if (chartTimeframe !== "All") return CHART_BUCKET_S[chartTimeframe] || 5;
+  if (!chartHistory.length) return 30;
+  const spanS = Math.max(1, (chartHistory[chartHistory.length - 1].t - chartHistory[0].t) / 1000);
+  let bucket = Math.max(1, Math.round(spanS / 80));
+  const bars = spanS / bucket;
+  if (bars > 100) bucket = Math.ceil(spanS / 100);
+  else if (bars < 60) bucket = Math.max(1, Math.floor(spanS / 60));
+  return Math.max(1, bucket);
+}
+
+function buildCandles(points) {
+  const intervalMs = chartBucketSeconds() * 1000;
+  const candles = [];
+  for (const p of points) {
+    const bucket = Math.floor(p.t / intervalMs) * intervalMs;
+    let c = candles[candles.length - 1];
+    if (!c || c.t !== bucket) {
+      candles.push({
+        t: bucket,
+        open: p.price, high: p.price, low: p.price, close: p.price,
+        above: p.above, baseline: p.baseline, below: p.below,
+      });
+    } else {
+      if (p.price > c.high) c.high = p.price;
+      if (p.price < c.low) c.low = p.price;
+      c.close = p.price;
+      if (p.above != null) c.above = p.above;
+      if (p.baseline != null) c.baseline = p.baseline;
+      if (p.below != null) c.below = p.below;
+    }
+  }
+  return candles;
+}
+
+function drawCandleChart() {
+  const ctx = chartCtx;
+  if (!ctx) return;
+  const W = chartW, H = chartH;
+  ctx.clearRect(0, 0, W, H);
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
+  ctx.setLineDash([]);
+
+  const candles = buildCandles(chartHistory);
+  if (!candles.length) return;
+
+  let minY = Infinity, maxY = -Infinity;
+  for (const c of candles) {
+    for (const v of [c.high, c.low, c.above, c.baseline, c.below]) {
+      if (v !== null) { if (v < minY) minY = v; if (v > maxY) maxY = v; }
+    }
+  }
+  let pad = (maxY - minY) * 0.08;
+  if (!(pad > 0)) pad = (Math.abs(maxY) || 1) * 0.001;
+  minY -= pad; maxY += pad;
+
+  const n = candles.length;
+  const x = (i) => (n === 1 ? W / 2 : (i / (n - 1)) * W);
+  const y = (v) => H - ((v - minY) / (maxY - minY)) * H;
+
+  const GRID = 4;
+  const span = maxY - minY;
+  const decimals = span < 1 ? 4 : span < 10 ? 3 : 2;
+  ctx.font = "10px ui-monospace, SFMono-Regular, Consolas, monospace";
+  for (let g = 0; g <= GRID; g++) {
+    const gy = (g / GRID) * H;
+    ctx.strokeStyle = "#1c2330";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, gy);
+    ctx.lineTo(W, gy);
+    ctx.stroke();
+    const val = maxY - (g / GRID) * span;
+    ctx.fillStyle = "#56606d";
+    ctx.textAlign = "left";
+    ctx.textBaseline = g === 0 ? "top" : "bottom";
+    ctx.fillText(val.toFixed(decimals), 6, g === 0 ? 3 : gy - 3);
+  }
+
+  const bodyW = Math.max(2, Math.min(14, (W / n) * 0.55));
+  const up = cssVar("--green");
+  const down = cssVar("--red");
+  for (let i = 0; i < n; i++) {
+    const c = candles[i];
+    const cx = x(i);
+    const hi = y(c.high), lo = y(c.low);
+    const o = y(c.open), cl = y(c.close);
+    const bull = c.close >= c.open;
+    ctx.strokeStyle = bull ? up : down;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(cx, hi);
+    ctx.lineTo(cx, lo);
+    ctx.stroke();
+    ctx.fillStyle = bull ? up : down;
+    const top = Math.min(o, cl);
+    const h = Math.max(1, Math.abs(cl - o));
+    ctx.fillRect(cx - bodyW / 2, top, bodyW, h);
+  }
+
+  const series = [
+    [ (c) => c.above, cssVar("--green"), [5, 4] ],
+    [ (c) => c.baseline, cssVar("--purple"), [5, 4] ],
+    [ (c) => c.below, cssVar("--red"), [5, 4] ],
+  ];
+  for (const [getter, color, dash] of series) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash(dash);
+    ctx.beginPath();
+    let pen = false;
+    for (let i = 0; i < n; i++) {
+      const v = getter(candles[i]);
+      if (v === null) { pen = false; continue; }
+      const X = x(i), Y = y(v);
+      if (!pen) { ctx.moveTo(X, Y); pen = true; }
+      else ctx.lineTo(X, Y);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  ctx.fillStyle = "#4d5867";
+  ctx.font = "10px ui-monospace, SFMono-Regular, Consolas, monospace";
+  ctx.textBaseline = "alphabetic";
+  ctx.textAlign = "left";
+  ctx.fillText(fmtClock(candles[0].t), 6, H - 6);
+  if (chartW >= 360) {
+    ctx.textAlign = "center";
+    ctx.fillText(fmtClock(candles[Math.floor(n / 2)].t), W / 2, H - 6);
+  }
+  ctx.textAlign = "right";
+  ctx.fillText(fmtClock(candles[n - 1].t), W - 6, H - 6);
+}
+
+function updateChartSpan() {
+  const el = $("chartSpan");
+  if (!el) return;
+  if (!chartHistory.length) { el.textContent = ""; return; }
+  const spanS = (chartHistory[chartHistory.length - 1].t - chartHistory[0].t) / 1000;
+  const windowS = CHART_WINDOW_S[chartTimeframe] || 300;
+  const fmt = (s) => s >= 90 ? `${Math.round(s / 60)}m` : `${Math.max(1, Math.round(s))}s`;
+  el.textContent = (spanS < windowS * 0.9)
+    ? `showing ${fmt(spanS)} / ${fmt(windowS)}`
+    : "";
+}
+
+function syncChartControls() {
+  document.querySelectorAll("#chartTimeframe button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.chartTimeframe === chartTimeframe)
+  );
+  document.querySelectorAll("#chartStyle button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.chartStyle === chartStyle)
+  );
+}
+
+$("chartTimeframe").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("button[data-chart-timeframe]");
+  if (!btn) return;
+  chartTimeframe = btn.dataset.chartTimeframe;
+  try { localStorage.setItem("chart.timeframe", chartTimeframe); } catch (e) {}
+  syncChartControls();
+  updateChartSpan();
+  drawChart();
+  refresh();  // fetch the new window immediately, not on the next poll
+});
+
+$("chartStyle").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("button[data-chart-style]");
+  if (!btn) return;
+  chartStyle = btn.dataset.chartStyle;
+  try { localStorage.setItem("chart.style", chartStyle); } catch (e) {}
+  syncChartControls();
+  drawChart();
+});
 
 function drawChart() {
   const ctx = chartCtx;
@@ -1463,6 +1693,11 @@ function drawChart() {
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText("Waiting for the first price tick…", W / 2, H / 2);
+    return;
+  }
+
+  if (chartStyle === "candles") {
+    drawCandleChart();
     return;
   }
 
@@ -2968,7 +3203,11 @@ async function refresh() {
   const timeout = setTimeout(() => pollCtrl.abort(), 4000);
 
   try {
-    const response = await fetch("/api/state", { cache: "no-store", signal: pollCtrl.signal });
+    const chartWindow = CHART_WINDOW_S[chartTimeframe] || 300;
+    const response = await fetch(
+      "/api/state?chart_window=" + chartWindow,
+      { cache: "no-store", signal: pollCtrl.signal }
+    );
     if (!response.ok) throw new Error("HTTP " + response.status);
     const state = await response.json();
     lastOkAt = Date.now();

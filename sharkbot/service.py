@@ -1123,7 +1123,9 @@ class BotService:
         }
 
     # ---------------------------------------------------------------- views
-    def snapshot(self, *, log_limit: int = 80) -> dict[str, Any]:
+    def snapshot(
+        self, *, log_limit: int = 80, chart_window: int | None = None
+    ) -> dict[str, Any]:
         orchestrator = self._orchestrator
         payload: dict[str, Any] = {
             "server_time": self._clock(),
@@ -1158,6 +1160,10 @@ class BotService:
         }
         if orchestrator is not None:
             payload["bot"] = orchestrator.snapshot()
+            if chart_window is not None:
+                payload["bot"]["chart"] = orchestrator.chart_series(
+                    window_s=chart_window
+                )
             if payload["bot"].get("price") is not None:
                 self.last_known_price = payload["bot"]["price"]
             if payload["bot"].get("tick_size") is not None:

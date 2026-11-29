@@ -1087,5 +1087,66 @@ class OrchestratorControlTests(unittest.TestCase):
         self.assertAlmostEqual(view["unrealised_pnl"], 10.0, places=6)
 
 
+class ChartRouteTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.service = make_service(self.tmp)
+        self.addCleanup(self.service.stop)
+        self.ui = UiServer(self.service, host="127.0.0.1", port=0)
+        self.ui.start_background()
+        self.addCleanup(self.ui.shutdown)
+        self.base = f"http://127.0.0.1:{self.ui.port}"
+
+    def test_state_carries_bounded_chart_when_window_requested(self):
+        self.assertTrue(self.service.start(live=False)["ok"])
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not self.service.running:
+            time.sleep(0.02)
+        time.sleep(1.2)  # let a few cycles record ticks
+        with urllib.request.urlopen(
+            self.base + "/api/state?chart_window=300", timeout=5
+        ) as response:
+            state = json.loads(response.read())
+        chart = state["bot"]["chart"]
+        self.assertIsInstance(chart, list)
+        self.assertTrue(chart)
+        self.assertLessEqual(len(chart), 600)
+        for key in ("t", "price", "above", "baseline", "below"):
+            self.assertIn(key, chart[0])
+
+    def test_state_without_window_param_omits_chart(self):
+        self.assertTrue(self.service.start(live=False)["ok"])
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not self.service.running:
+            time.sleep(0.02)
+        with urllib.request.urlopen(self.base + "/api/state", timeout=5) as response:
+            state = json.loads(response.read())
+        self.assertIsNotNone(state["bot"])
+        self.assertNotIn("chart", state["bot"])
+
+    def test_state_rejects_garbage_window_gracefully(self):
+        self.assertTrue(self.service.start(live=False)["ok"])
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not self.service.running:
+            time.sleep(0.02)
+        with urllib.request.urlopen(
+            self.base + "/api/state?chart_window=abc", timeout=5
+        ) as response:
+            state = json.loads(response.read())
+        self.assertNotIn("chart", state["bot"])
+
+    def test_page_has_timeframe_and_style_controls(self):
+        with urllib.request.urlopen(self.base + "/", timeout=5) as response:
+            html = response.read().decode()
+        for tf in ("1m", "5m", "15m", "30m", "1h", "All"):
+            self.assertIn(f'data-chart-timeframe="{tf}"', html)
+        self.assertIn('data-chart-style="line"', html)
+        self.assertIn('data-chart-style="candles"', html)
+        self.assertIn("chartTimeframe", html)
+        self.assertIn("chartStyle", html)
+
+
 if __name__ == "__main__":
     unittest.main()
