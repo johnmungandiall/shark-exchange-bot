@@ -98,7 +98,7 @@ class FakeClient:
         return {"ok": True}
 
 
-def build(tmp: Path, *, price: float = 1000.0, live: bool = False, ladder=None, window=None):
+def build(tmp: Path, *, price: float = 1000.0, live: bool = False, ladder=None, window=None, perf_log=None):
     clock = Clock()
     feed = FakeFeed(clock)
     client = FakeClient()
@@ -154,6 +154,7 @@ def build(tmp: Path, *, price: float = 1000.0, live: bool = False, ladder=None, 
         clock=clock,
         sleep=lambda _s: None,
         log=lambda _m: None,
+        perf_log=perf_log,
     )
     return orchestrator, feed, clock, broker, client
 

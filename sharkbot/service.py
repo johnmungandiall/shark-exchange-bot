@@ -20,9 +20,10 @@ import time
 from collections import deque
 from typing import Any, Callable
 
-from .config import BotConfig
+from .config import BotConfig, PROJECT_ROOT
 from .feed import PriceFeed, SocketPriceFeed
 from .guards import TargetLadder
+from .perf_log import PerfLog, settings_snapshot
 from .orchestrator import Orchestrator
 from .ordersettings import apply_to_config, order_settings_view, validate_order_updates
 from .laddersettings import (
@@ -106,6 +107,7 @@ class BotService:
         contracts_interval: float = 60.0,
     ) -> None:
         self.config = config
+        self.perf_log = PerfLog.from_env(default_dir=PROJECT_ROOT / "logs")
         self._builder = builder
         self._guards_factory = guards_factory
         self.log_handler = log_handler
@@ -360,6 +362,7 @@ class BotService:
                     guards=self._guards_factory(),
                     clock=self._clock,
                     live=want_live,
+                    perf_log=self.perf_log,
                 )
             except Exception as exc:  # noqa: BLE001 - reported to the dashboard
                 self.last_start_error = f"{type(exc).__name__}: {exc}"
@@ -475,6 +478,11 @@ class BotService:
         except OSError as exc:
             return {"ok": False, "message": f"could not save the P&L reset: {exc}"}
         if orchestrator is not None:
+            try:
+                orchestrator.emit_session_summary("pnl_reset")
+                orchestrator.clear_session_perf()
+            except Exception:  # noqa: BLE001 - logging must never break the dashboard
+                pass
             orchestrator.realised_pnl = 0.0
             orchestrator.trades = 0
             orchestrator.state.realised_pnl = 0.0
@@ -484,6 +492,19 @@ class BotService:
         LOGGER.info("P&L reset in PAPER mode")
         return {"ok": True, "message": "P&L reset to 0"}
 
+    def _emit_settings_changed(self, changed_keys: list[str]) -> None:
+        try:
+            mode = "live" if (self.started_live or self.config.live) else "paper"
+            self.perf_log.record(
+                "settings_snapshot",
+                mode=mode,
+                symbol=self.config.symbol,
+                **settings_snapshot(self.config),
+                changed_keys=changed_keys,
+            )
+        except Exception as exc:  # noqa: BLE001 - logging must never break the dashboard
+            LOGGER.warning("perf settings snapshot failed: %s", exc)
+
     def update_params(self, updates: object) -> dict[str, Any]:
         """Change the breakout / trailing inputs, live or for the next start."""
         orchestrator = self._orchestrator
@@ -492,6 +513,9 @@ class BotService:
                 applied = orchestrator.update_params(updates)
             except (ValueError, TypeError) as exc:
                 return {"ok": False, "message": str(exc)}
+            self._emit_settings_changed(
+                sorted(updates) if isinstance(updates, dict) else []
+            )
             return {
                 "ok": True,
                 "message": "applied — the live line uses them from the next tick",
@@ -518,6 +542,9 @@ class BotService:
             return {"ok": False, "message": f"could not save the inputs: {exc}"}
         self.config.engine = params
         LOGGER.info("strategy inputs saved for the next start: %s", params_dict(params))
+        self._emit_settings_changed(
+            sorted(updates) if isinstance(updates, dict) else []
+        )
         return {
             "ok": True,
             "message": "saved — the next start uses them",
@@ -560,6 +587,7 @@ class BotService:
         message = "applied — the next order uses them"
         if note:
             message += f"; {note}"
+        self._emit_settings_changed(sorted(values))
         return {"ok": True, "message": message, "order_settings": values}
 
     def update_ladder_settings(self, updates: object) -> dict[str, Any]:
@@ -616,6 +644,7 @@ class BotService:
         message = "applied — the ladder uses them from the next rung"
         if rung_note:
             message += f"; {rung_note}"
+        self._emit_settings_changed(sorted(values))
         return {
             "ok": True,
             "message": message,
@@ -665,6 +694,7 @@ class BotService:
         except OSError as exc:
             return {"ok": False, "message": f"could not save the auto-round settings: {exc}"}
         LOGGER.info("auto-round settings updated: %s", values)
+        self._emit_settings_changed(sorted(values))
         return {
             "ok": True,
             "message": (
@@ -728,6 +758,7 @@ class BotService:
                 values["symbol"],
                 self.config.symbol,
             )
+            self._emit_settings_changed(["symbol"])
             return {
                 "ok": True,
                 "message": (
@@ -741,6 +772,7 @@ class BotService:
         apply_symbol_to_config(self.config, values)
 
         LOGGER.info("trading pair set to %s (next start)", values["symbol"])
+        self._emit_settings_changed(["symbol"])
         return {
             "ok": True,
             "message": f"saved — the next start trades {values['symbol']}",

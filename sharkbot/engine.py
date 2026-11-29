@@ -209,6 +209,17 @@ class IndexCrossEngine:
             maxlen=self._RANGE_SAMPLES_MAX
         )
         self._last_range_sample_at: float | None = None
+        # ---- per-trade telemetry (read by the orchestrator for the perf log) --
+        self._peak_favorable_price: float | None = None
+        self._peak_adverse_price: float | None = None
+        self._baseline_at_entry: float | None = None
+        self._entry_overshoot_pct: float | None = None
+        self._bottom_trail_moves = 0
+        self._ticks_at_entry = 0
+        self._entry_sideways: dict[str, Any] | None = None
+        # transient observations drained by the orchestrator each cycle
+        self._skip_signal: dict[str, Any] | None = None
+        self._zone_events: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------ state
     def reset(self) -> None:
@@ -231,6 +242,15 @@ class IndexCrossEngine:
         self._chop_until = 0.0
         self._range_samples.clear()
         self._last_range_sample_at = None
+        self._peak_favorable_price = None
+        self._peak_adverse_price = None
+        self._baseline_at_entry = None
+        self._entry_overshoot_pct = None
+        self._bottom_trail_moves = 0
+        self._ticks_at_entry = 0
+        self._entry_sideways = None
+        self._skip_signal = None
+        self._zone_events.clear()
 
     def seed(self, baseline: float, side: Side = Side.NONE, price: float | None = None) -> None:
         """Re-arm the line at a known price (restart after a target ladder)."""
@@ -607,10 +627,18 @@ class IndexCrossEngine:
         elif self.side is Side.CALL:
             self.highest = price if self.highest is None else max(self.highest, price)
             self.lowest = price if self.lowest is None else min(self.lowest, price)
+            if self._peak_favorable_price is None or price > self._peak_favorable_price:
+                self._peak_favorable_price = price
+            if self._peak_adverse_price is None or price < self._peak_adverse_price:
+                self._peak_adverse_price = price
             decision = self._decide_call(price, now)
         else:
             self.lowest = price if self.lowest is None else min(self.lowest, price)
             self.highest = price if self.highest is None else max(self.highest, price)
+            if self._peak_favorable_price is None or price < self._peak_favorable_price:
+                self._peak_favorable_price = price
+            if self._peak_adverse_price is None or price > self._peak_adverse_price:
+                self._peak_adverse_price = price
             decision = self._decide_put(price, now)
 
         self._trail(price)
@@ -621,8 +649,10 @@ class IndexCrossEngine:
     # ---------------------------------------------------------------- flat
     def _decide_flat(self, price: float, now: float, above: float, below: float) -> Decision:
         if self._is_sideways(now):
+            self._note_skip_signal(price, above, below)
             self._clear_arm()
             return Decision.NONE
+
         params = self.params
         if self._pending_enter is not None and self._pending_enter_side is not None:
             side = self._pending_enter_side
@@ -660,6 +690,21 @@ class IndexCrossEngine:
             return Decision.NONE
 
         return Decision.NONE
+
+    def _note_skip_signal(self, price: float, above: float, below: float) -> None:
+        """Record a blocked breakout for the perf log (deduped upstream)."""
+        if _ge(price, above) and self._allows(Side.CALL):
+            self._skip_signal = {
+                "side": "call",
+                "price": price,
+                "baseline": self.baseline,
+            }
+        elif _le(price, below) and self._allows(Side.PUT):
+            self._skip_signal = {
+                "side": "put",
+                "price": price,
+                "baseline": self.baseline,
+            }
 
     # ---------------------------------------------------------------- call
     def _decide_call(self, price: float, now: float) -> Decision:
@@ -733,7 +778,29 @@ class IndexCrossEngine:
         self._pending_enter = None
         self._pending_enter_side = None
         self._pending_exit = None
+        # per-trade telemetry (perf log)
+        self._peak_favorable_price = price
+        self._peak_adverse_price = price
+        self._baseline_at_entry = self.baseline
+        self._entry_overshoot_pct = self._overshoot_at_entry(side, price)
+        self._bottom_trail_moves = 0
+        self._ticks_at_entry = self.ticks
+        self._entry_sideways = None
         return Decision.ENTER_CALL if side is Side.CALL else Decision.ENTER_PUT
+
+    def _overshoot_at_entry(self, side: Side, price: float) -> float | None:
+        """Distance past the breakout line at entry, as % of that line."""
+        if self.baseline is None:
+            return None
+        if side is Side.CALL:
+            level = self.above
+        else:
+            level = self.below
+        if level is None or level <= 0:
+            return None
+        if side is Side.CALL:
+            return (price - level) / level * 100.0
+        return (level - price) / level * 100.0
 
     def abort_entry(self, price: float) -> None:
         """Undo an entry the session gate refused, keeping the Base Line."""
@@ -743,6 +810,7 @@ class IndexCrossEngine:
     def _arm(self, side: Side, now: float) -> None:
         self._pending_enter = _Pending(armed_at=now)
         self._pending_enter_side = side
+        self._zone_events.append({"kind": "delay", "side": side.value, "t": now})
 
     def _clear_arm(self) -> None:
         self._pending_enter = None
@@ -750,6 +818,7 @@ class IndexCrossEngine:
 
     def _reform(self, price: float) -> None:
         """Zone timeout: adopt the live price as the new Base Line immediately."""
+        self._zone_events.append({"kind": "timeout_reform", "price": price})
         self.baseline = price
         self.highest = price
         self.lowest = price
@@ -795,19 +864,25 @@ class IndexCrossEngine:
             # live anchor only binds while price is falling, pulling the line
             # down with a dip so a deep drop cannot leave it stranded high.
             if params.trail_pct > 0 and params.bottom_trail_pct > 0:
-                self.baseline = min(
+                new_baseline = min(
                     self.baseline,
                     price * (1 + params.bottom_trail_pct / 100.0),
                 )
+                if new_baseline != self.baseline:
+                    self._bottom_trail_moves += 1
+                    self.baseline = new_baseline
             return
         if self.side is Side.PUT:
             if params.trail_pct > 0 and self.lowest is not None:
                 self.baseline = min(self.baseline, self.lowest * (1 + distance))
             if params.trail_pct > 0 and params.bottom_trail_pct > 0:
-                self.baseline = max(
+                new_baseline = max(
                     self.baseline,
                     price * (1 - params.bottom_trail_pct / 100.0),
                 )
+                if new_baseline != self.baseline:
+                    self._bottom_trail_moves += 1
+                    self.baseline = new_baseline
             return
 
         # flat: the line freezes — no trailing while no position is open

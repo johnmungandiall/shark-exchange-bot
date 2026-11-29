@@ -38,6 +38,9 @@ from .tunables import (
     tick_size,
 )
 
+from collections import deque
+from .perf_log import PerfLog, settings_snapshot
+
 LOGGER = logging.getLogger("sharkbot.orchestrator")
 
 # how long to wait before retrying a failed square-off
@@ -80,6 +83,7 @@ class Orchestrator:
         sleep: Callable[[float], None] = time.sleep,
         log: Callable[[str], None] = LOGGER.info,
         live: bool | None = None,
+        perf_log: Any | None = None,
     ) -> None:
         self.config = config
         self.client = client
@@ -97,6 +101,20 @@ class Orchestrator:
         # configured default — the mode the BROKER was built for must be the
         # mode we report, never the config default
         self.live = config.live if live is None else live
+        self.perf_log = perf_log or PerfLog(enabled=False)
+        # per-session perf-log bookkeeping
+        self._open_at: float | None = None
+        self._realised_at_entry: float | None = None
+        self._entry_ticks = 0
+        self._last_skip_log: dict[str, float] = {}
+        self._pending_skips: deque[dict[str, Any]] = deque(maxlen=50)
+        self._skip_total = 0
+        self._skip_by_reason: dict[str, int] = {}
+        self._session_trades: list[dict[str, Any]] = []
+        self._round_start_at: float | None = None
+        self._round_start_trades = 0
+        self._round_base_realised: float | None = None
+        self._round_peak_total: float | None = None
         self.realised_pnl = 0.0
         self.trades = 0
         # how many entry orders were actually sent and accepted — "trades"
@@ -143,6 +161,7 @@ class Orchestrator:
         self.broker.ensure_preferences()
         self._load_contract_resolution()
         self._apply_saved_params()
+        self._emit_settings_snapshot()
         self._maybe_preload_sideways_history()
         if self.state.engine.baseline is not None:
             self.engine.restore(self.state.engine)
@@ -342,6 +361,7 @@ class Orchestrator:
         finally:
             self._save(force=True)
             self._shutdown_report()
+            self.emit_session_summary("stop")
         return 0
 
     def cycle(self) -> CycleResult:
@@ -449,6 +469,7 @@ class Orchestrator:
         elif self._close_not_before > now and self.engine.side is Side.NONE:
             self.engine.set_flat_suppressed(False)
 
+        self._drain_telemetry(price, now)
         self._save()
         return result
 
@@ -478,6 +499,13 @@ class Orchestrator:
             )
             self.state.believed_quantity = position.quantity
             self._cache_position(position)
+            self._open_at = self.clock()
+            self._realised_at_entry = self.realised_pnl
+            self._entry_ticks = self.engine.ticks
+            try:
+                self.engine._entry_sideways = self.engine.sideways_status(self._open_at)
+            except Exception:  # noqa: BLE001 - telemetry only
+                self.engine._entry_sideways = None
             self.orders_placed += 1
             self.log(
                 f"ENTER {side} {position.quantity} {self.config.symbol} @ {price} "
@@ -529,6 +557,7 @@ class Orchestrator:
         self.state.believed_quantity = None
         self._cache_position(None)
         self._record_result(position, price, reason)
+        self._emit_trade_closed(position, price, reason)
         return f"closed ({reason})"
 
     def _record_result(self, position: Position, price: float | None, reason: str) -> None:
@@ -550,6 +579,323 @@ class Orchestrator:
             )
         self._reconcile_realised()
         self._apply_daily_reset()
+
+    # ------------------------------------------------------------ perf log
+    def _perf_record(self, event: str, **fields: Any) -> None:
+        self.perf_log.record(
+            event,
+            mode="live" if self.live else "paper",
+            symbol=self.config.symbol,
+            **fields,
+        )
+
+    def _emit_settings_snapshot(
+        self, changed_keys: list[str] | None = None
+    ) -> None:
+        try:
+            self._perf_record(
+                "settings_snapshot",
+                **settings_snapshot(self.config),
+                changed_keys=changed_keys or [],
+            )
+        except Exception as exc:  # noqa: BLE001 - logging must never break the loop
+            LOGGER.warning("perf settings snapshot failed: %s", exc)
+
+    def _map_exit_reason(self, reason: str) -> str:
+        if self.engine.flip_target is not None:
+            return "flip"
+        if reason == "strategy exit":
+            return "baseline"
+        if reason == "target ladder":
+            return "ladder_rung"
+        if isinstance(reason, str) and reason.startswith("auto round"):
+            return "round_end"
+        if reason in (
+            "stop — square off before shutdown",
+            "manual square-off",
+            "price-frozen watchdog",
+        ):
+            return "square_off"
+        return "manual"
+
+    def _emit_trade_closed(
+        self, position: Position, price: float | None, reason: str
+    ) -> None:
+        """One closed trade with full strategy/order/ladder/sideways diagnostics."""
+        try:
+            self._build_trade_closed(position, price, reason)
+        except Exception as exc:  # noqa: BLE001 - logging must never crash the loop
+            LOGGER.warning("perf trade_closed record failed: %s", exc)
+
+    def _build_trade_closed(
+        self, position: Position, price: float | None, reason: str
+    ) -> None:
+        entry = position.entry_price
+        exit_price = price if price is not None else entry
+        qty = position.quantity
+        side_long = position.side == "LONG"
+        notional = qty * entry
+        gross = (exit_price - entry) * qty if side_long else (entry - exit_price) * qty
+
+        fee_rate = 0.0
+        rules = getattr(self.broker, "rules", None)
+        if rules is not None:
+            try:
+                fee_rate = float(getattr(rules, "taker_fee_pct", 0.0)) / 100.0
+            except (TypeError, ValueError):
+                fee_rate = 0.0
+        fees = (notional + qty * exit_price) * fee_rate
+        net = gross - fees
+
+        eng = self.engine
+        fav = eng._peak_favorable_price
+        adv = eng._peak_adverse_price
+        mfe_pct = mae_pct = realized_pct = giveback_pct = None
+        if entry and entry > 0:
+            if side_long:
+                mfe_pct = (fav - entry) / entry * 100.0 if fav is not None else 0.0
+                mae_pct = (adv - entry) / entry * 100.0 if adv is not None else 0.0
+                realized_pct = (exit_price - entry) / entry * 100.0
+            else:
+                mfe_pct = (entry - fav) / entry * 100.0 if fav is not None else 0.0
+                mae_pct = (entry - adv) / entry * 100.0 if adv is not None else 0.0
+                realized_pct = (entry - exit_price) / entry * 100.0
+            giveback_pct = mfe_pct - realized_pct
+
+        base_entry = eng._baseline_at_entry
+        base_exit = eng.baseline
+        trailed_into_profit = False
+        if base_entry is not None and base_exit is not None and entry and entry > 0:
+            if side_long and base_exit > entry:
+                trailed_into_profit = True
+            elif not side_long and base_exit < entry:
+                trailed_into_profit = True
+
+        peak_upnl = 0.0
+        if fav is not None and entry and entry > 0:
+            peak_upnl = (fav - entry) * qty if side_long else (entry - fav) * qty
+
+        rung = self.guards.ladder.rung
+        near_miss = False
+        if rung is not None and self._realised_at_entry is not None:
+            base = self._realised_at_entry
+            peak_total = base + peak_upnl
+            target_dist = rung - base
+            if target_dist > 0 and peak_total >= base + 0.7 * target_dist:
+                if self.realised_pnl < rung:
+                    near_miss = True
+
+        hold_s = None
+        if self._open_at is not None:
+            hold_s = round(self.clock() - self._open_at, 1)
+
+        leverage = self.config.leverage or 1
+        peak_margin_dd = (
+            abs(min(0.0, mae_pct)) * leverage
+        ) if mae_pct is not None else None
+        trade_ticks = eng.ticks - eng._ticks_at_entry
+
+        self._perf_record(
+            "trade_closed",
+            side=position.side,
+            qty=qty,
+            entry_price=entry,
+            exit_price=exit_price,
+            hold_s=hold_s,
+            gross_pnl_inr=round(gross, 2),
+            fees_inr=round(fees, 2),
+            net_pnl_inr=round(net, 2),
+            exit_reason=self._map_exit_reason(reason),
+            baseline_at_entry=base_entry,
+            baseline_at_exit=base_exit,
+            trailed_into_profit=trailed_into_profit,
+            mfe_pct=round(mfe_pct, 4) if mfe_pct is not None else None,
+            mae_pct=round(mae_pct, 4) if mae_pct is not None else None,
+            realized_move_pct=round(realized_pct, 4) if realized_pct is not None else None,
+            giveback_pct=round(giveback_pct, 4) if giveback_pct is not None else None,
+            entry_overshoot_pct=eng._entry_overshoot_pct,
+            bottom_trail_moves=eng._bottom_trail_moves,
+            trade_ticks=trade_ticks,
+            leverage=leverage,
+            margin_mode=self.config.margin_mode,
+            margin_inr=self.config.margin_per_trade_inr,
+            notional_inr=round(notional, 2),
+            peak_margin_dd_pct=(
+                round(peak_margin_dd, 4) if peak_margin_dd is not None else None
+            ),
+            peak_upnl_inr=round(peak_upnl, 2),
+            next_rung_target_inr=rung,
+            ladder_near_miss=near_miss,
+            entry_sideways=eng._entry_sideways,
+        )
+        self._session_trades.append(
+            {
+                "net": net,
+                "gross": gross,
+                "fees": fees,
+                "hold_s": hold_s,
+                "mfe_pct": mfe_pct,
+                "mae_pct": mae_pct,
+                "giveback_pct": giveback_pct,
+                "near_miss": near_miss,
+                "exit_reason": self._map_exit_reason(reason),
+                "side": position.side,
+            }
+        )
+        # per-trade telemetry is consumed; reset for the next trade
+        eng._peak_favorable_price = None
+        eng._peak_adverse_price = None
+        eng._baseline_at_entry = None
+        eng._entry_overshoot_pct = None
+        eng._bottom_trail_moves = 0
+        eng._ticks_at_entry = 0
+        eng._entry_sideways = None
+        self._open_at = None
+        self._realised_at_entry = None
+
+    def _drain_telemetry(self, price: float, now: float) -> None:
+        self._emit_skip_signal(price, now)
+        self._emit_skip_outcomes(price, now)
+        self._drain_zone_events()
+        self._track_round_peak(price)
+
+    def _emit_skip_signal(self, price: float, now: float) -> None:
+        sig = self.engine._skip_signal
+        if sig is None:
+            return
+        self.engine._skip_signal = None
+        side = sig["side"]
+        last = self._last_skip_log.get(side)
+        if last is not None and now - last < 15.0:
+            return
+        self._last_skip_log[side] = now
+        status = self.engine.sideways_status(now)
+        reason = status.get("reason") or "none"
+        self._skip_total += 1
+        self._skip_by_reason[reason] = self._skip_by_reason.get(reason, 0) + 1
+        self._perf_record(
+            "signal_skipped",
+            side=side,
+            price=sig["price"],
+            baseline=sig.get("baseline"),
+            reason=status.get("reason"),
+            sideways_mode=status.get("mode"),
+            er=status.get("efficiency_ratio"),
+            range_pct=status.get("range_pct"),
+            crosses=status.get("crosses"),
+            eff_min_er=status.get("eff_min_er"),
+            eff_min_range_pct=status.get("eff_min_range_pct"),
+        )
+        sign = 1.0 if side == "call" else -1.0
+        self._pending_skips.append(
+            {
+                "t0": now,
+                "p0": sig["price"],
+                "sign": sign,
+                "reason": reason,
+                "m30": None,
+                "sent30": False,
+                "sent60": False,
+            }
+        )
+
+    def _emit_skip_outcomes(self, price: float, now: float) -> None:
+        kept = []
+        for item in self._pending_skips:
+            dt = now - item["t0"]
+            p0 = item["p0"]
+            move = (item["sign"] * (price - p0) / p0 * 100.0) if p0 else 0.0
+            side_label = "call" if item["sign"] > 0 else "put"
+            if dt >= 60.0 and not item["sent60"]:
+                m30 = item["m30"] if item["sent30"] else None
+                self._perf_record(
+                    "skip_outcome",
+                    side=side_label,
+                    reason=item["reason"],
+                    t0=item["t0"],
+                    move_30s_pct=round(m30, 4) if m30 is not None else None,
+                    move_60s_pct=round(move, 4),
+                    trended=move > 0,
+                )
+                continue
+            if dt >= 30.0 and not item["sent30"]:
+                item["sent30"] = True
+                item["m30"] = round(move, 4)
+                self._perf_record(
+                    "skip_outcome",
+                    side=side_label,
+                    reason=item["reason"],
+                    t0=item["t0"],
+                    move_30s_pct=round(move, 4),
+                    move_60s_pct=None,
+                    trended=None,
+                )
+            kept.append(item)
+        self._pending_skips = deque(kept, maxlen=50)
+
+    def _drain_zone_events(self) -> None:
+        events = self.engine._zone_events
+        if not events:
+            return
+        self.engine._zone_events = []
+        for ev in events:
+            self._perf_record("zone_event", **ev)
+
+    def _track_round_peak(self, price: float) -> None:
+        rounds = self.guards.rounds
+        if not rounds.enabled or rounds.started_at is None:
+            return
+        position = self._cached_position_obj
+        unrealised = None if position is None else self._position_pnl(position, price)
+        total = self.realised_pnl + (unrealised or 0.0)
+        if self._round_peak_total is None or total > self._round_peak_total:
+            self._round_peak_total = total
+
+    def emit_session_summary(self, reason: str = "stop") -> None:
+        trades = self._session_trades
+        n = len(trades)
+        summary: dict[str, Any] = {"reason": reason, "trades": n}
+        if n:
+            wins = sum(1 for t in trades if t["net"] > 0)
+            gross = sum(t["gross"] for t in trades)
+            fees = sum(t["fees"] for t in trades)
+            net = sum(t["net"] for t in trades)
+            gross_pos = sum(t["gross"] for t in trades if t["gross"] > 0)
+            gross_neg = abs(sum(t["gross"] for t in trades if t["gross"] < 0))
+            profit_factor = None
+            if gross_neg > 0:
+                profit_factor = gross_pos / gross_neg
+            holds = [t["hold_s"] for t in trades if t["hold_s"] is not None]
+            mfes = [t["mfe_pct"] for t in trades if t["mfe_pct"] is not None]
+            maes = [t["mae_pct"] for t in trades if t["mae_pct"] is not None]
+            gbs = [t["giveback_pct"] for t in trades if t["giveback_pct"] is not None]
+            summary.update(
+                {
+                    "win_rate": round(wins / n, 4),
+                    "gross_pnl_inr": round(gross, 2),
+                    "fees_inr": round(fees, 2),
+                    "net_pnl_inr": round(net, 2),
+                    "profit_factor": profit_factor,
+                    "avg_hold_s": round(sum(holds) / len(holds), 1) if holds else None,
+                    "avg_mfe_pct": round(sum(mfes) / len(mfes), 4) if mfes else None,
+                    "avg_mae_pct": round(sum(maes) / len(maes), 4) if maes else None,
+                    "avg_giveback_pct": round(sum(gbs) / len(gbs), 4) if gbs else None,
+                    "ladder_near_misses": sum(1 for t in trades if t["near_miss"]),
+                }
+            )
+        elapsed_min = max((self.clock() - self._started_at) / 60.0, 1e-9)
+        summary["ticks_per_min"] = round(self.engine.ticks / elapsed_min, 2)
+        summary["skips_total"] = self._skip_total
+        summary["skips_by_reason"] = dict(self._skip_by_reason)
+        self._perf_record("session_summary", **summary)
+
+    def clear_session_perf(self) -> None:
+        """Reset per-session perf accumulators after a P&L reset."""
+        self._session_trades = []
+        self._skip_total = 0
+        self._skip_by_reason = {}
+        self._pending_skips = deque(maxlen=50)
+        self._last_skip_log = {}
 
     def _settle_pnl(self, position: Position, price: float | None) -> float | None:
         """One closed trade's result.
@@ -679,6 +1025,18 @@ class Orchestrator:
         if rounds.started_at is None:
             self.engine.reset()
             rounds.begin(now, total)
+            self._round_start_at = now
+            self._round_start_trades = self.trades
+            self._round_base_realised = self.realised_pnl
+            self._round_peak_total = total
+            self._perf_record(
+                "round_event",
+                kind="round_start",
+                index=rounds.index,
+                time_limit_s=rounds.seconds,
+                profit_limit_inr=rounds.profit,
+                rest_s=rounds.pause_seconds,
+            )
             LOGGER.info(
                 "auto round %d started (time limit %s, profit target %s)",
                 rounds.index,
@@ -710,6 +1068,29 @@ class Orchestrator:
             return "round-close-retry"
         self.engine.reset()
         rounds.finish(now, reason)
+        started_at = self._round_start_at or now
+        duration_s = now - started_at
+        trades_count = self.trades - self._round_start_trades
+        base = (
+            self._round_base_realised
+            if self._round_base_realised is not None
+            else self.realised_pnl
+        )
+        round_pnl = self.realised_pnl - base
+        peak = self._round_peak_total
+        peak_round_pnl = (peak - base) if peak is not None else round_pnl
+        self._perf_record(
+            "round_event",
+            kind="round_end",
+            index=rounds.index,
+            end_reason=reason,
+            duration_s=round(duration_s, 1),
+            round_pnl_inr=round(round_pnl, 2),
+            peak_round_pnl_inr=round(peak_round_pnl, 2),
+            trades_count=trades_count,
+        )
+        self._round_start_at = None
+        self._round_peak_total = None
         LOGGER.info(
             "auto round %d closed (%s); pause %s, then round %d starts fresh",
             rounds.index,
@@ -766,9 +1147,24 @@ class Orchestrator:
         unrealised = None if position is None else self._position_pnl(position, price)
         total = self.realised_pnl + (unrealised or 0.0)
         ladder.ensure_started(total)
+        rung_before_clamp = ladder.rung
         ladder.cap_gap(total)
+        if ladder.rung != rung_before_clamp:
+            self._perf_record(
+                "ladder_event",
+                kind="max_gap_clamped",
+                old_rung=rung_before_clamp,
+                new_rung=ladder.rung,
+            )
         if position is None or not ladder.reached(total):
             return False
+        self._perf_record(
+            "ladder_event",
+            kind="rung_hit",
+            rung=ladder.rung,
+            step=ladder.step,
+            total=round(total, 2),
+        )
         LOGGER.info(
             "target ladder rung %.2f reached (total %.2f, realised %.2f) — squaring off",
             ladder.rung or 0.0,
@@ -923,6 +1319,7 @@ class Orchestrator:
             self.engine.params, updates, price=self._mark_price, tick=self._tick_size
         )
         self.engine.params = params
+        self.config.engine = params
         self.state.engine_params = params_dict(params)
         self._save(force=True)
         self._feasibility_warned_for = None
@@ -1017,6 +1414,7 @@ class Orchestrator:
             self.engine.set_flat_suppressed(True)
             if position is not None:
                 self._record_result(position, self._last_mark, reason)
+                self._emit_trade_closed(position, self._last_mark, reason)
             self._close_attempts = 0
             self._close_not_before = 0.0
             self.state.believed_open_side = None
