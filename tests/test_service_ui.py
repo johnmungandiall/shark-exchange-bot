@@ -1147,6 +1147,64 @@ class ChartRouteTests(unittest.TestCase):
         self.assertIn("chartTimeframe", html)
         self.assertIn("chartStyle", html)
 
+    def test_state_accepts_chart_offset_s(self):
+        self.assertTrue(self.service.start(live=False)["ok"])
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not self.service.running:
+            time.sleep(0.02)
+        time.sleep(1.2)
+        with urllib.request.urlopen(
+            self.base + "/api/state?chart_window=300&chart_offset_s=15", timeout=5
+        ) as response:
+            state = json.loads(response.read())
+        chart = state["bot"]["chart"]
+        self.assertIsInstance(chart, list)
+        self.assertLessEqual(len(chart), 600)
+
+    def test_page_has_chart_history_navigation_controls(self):
+        with urllib.request.urlopen(self.base + "/", timeout=5) as response:
+            html = response.read().decode()
+        self.assertIn('id="btnChartOlder"', html)
+        self.assertIn('id="btnChartNewer"', html)
+        self.assertIn('id="btnChartLive"', html)
+        self.assertIn("chartEndMs", html)
+
+    def test_state_accepts_absolute_chart_end_and_earliest(self):
+        self.assertTrue(self.service.start(live=False)["ok"])
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not self.service.running:
+            time.sleep(0.02)
+        time.sleep(1.2)
+        now = time.time()
+        with urllib.request.urlopen(
+            self.base + "/api/state?chart_window=300&chart_end=" + str(now),
+            timeout=5,
+        ) as response:
+            state = json.loads(response.read())
+        chart = state["bot"]["chart"]
+        self.assertIsInstance(chart, list)
+        self.assertTrue(chart)
+        self.assertLessEqual(len(chart), 600)
+        # the returned window must actually be anchored at chart_end
+        self.assertLessEqual(chart[0]["t"], now)
+        self.assertGreaterEqual(chart[0]["t"], now - 300)
+        self.assertLessEqual(chart[-1]["t"], now)
+        # earliest cannot be newer than the first window point
+        self.assertLessEqual(state["bot"]["chart_earliest"], chart[0]["t"])
+
+    def test_state_caps_huge_query_values(self):
+        self.assertTrue(self.service.start(live=False)["ok"])
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not self.service.running:
+            time.sleep(0.02)
+        with urllib.request.urlopen(
+            self.base + "/api/state?chart_window=99999999&chart_offset_s=99999999",
+            timeout=5,
+        ) as response:
+            state = json.loads(response.read())
+        self.assertIsInstance(state["bot"]["chart"], list)
+        self.assertLessEqual(len(state["bot"]["chart"]), 600)
+
 
 if __name__ == "__main__":
     unittest.main()
