@@ -150,6 +150,57 @@
   .modeToggle button.active.live { background: #4a1d1d; color: var(--red); }
   .modeToggle button:disabled { opacity: .45; cursor: not-allowed; }
 
+  /* compact sideways filter strip in the second ribbon */
+  .sideway-ribbon {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: 12px;
+    padding-left: 16px;
+    border-left: 1px solid var(--line);
+    flex-wrap: wrap;
+  }
+  .sideway-ribbon .sw-sliders {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .sideway-ribbon .sw-rfield {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1px;
+    min-width: 74px;
+  }
+  .sideway-ribbon .sw-rlabel {
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: .5px;
+    text-transform: uppercase;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .sideway-ribbon input[type=range] {
+    width: 74px;
+    height: 16px;
+    padding: 0;
+    margin: 0;
+    background: transparent;
+    border: none;
+    accent-color: var(--blue);
+  }
+  .sideway-ribbon input[type=range]:disabled { opacity: .4; }
+  .sideway-ribbon .sw-rvalue {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text);
+    white-space: nowrap;
+  }
+  .sideway-ribbon .modeToggle button { padding: 5px 9px; font-size: 11px; }
+  .sideway-ribbon button:disabled { opacity: .5; }
+
   button {
     font: inherit;
     font-weight: 600;
@@ -655,6 +706,15 @@
   </div>
   <div class="danger-zone">
     <button type="button" id="btnClose" class="danger" disabled>Square off</button>
+  </div>
+  <div class="sideway-ribbon" id="sidewayRibbon">
+    <div class="modeToggle" id="r_sidewayModeToggle" role="group" aria-label="Sideways filter mode">
+      <button type="button" data-sideway-mode="off">Off</button>
+      <button type="button" data-sideway-mode="auto">Auto</button>
+      <button type="button" data-sideway-mode="manual" class="active">Manual</button>
+    </div>
+    <div class="sw-sliders" id="sidewayRibbonSliders"></div>
+    <button type="button" id="btnApplySidewaysRibbon" class="primary" disabled>Apply</button>
   </div>
 </header>
 <div id="noticeBanner" class="banner" hidden role="alert"></div>
@@ -2030,6 +2090,7 @@ $("btnCloseSettingsTop").addEventListener("click", () => $("settingsDialog").clo
 $("settingsDialog").addEventListener("close", () => {
   pendingSidewayMode = null;
   applySidewayModeUI();
+  updateSidewayRibbonApply();
   showSettingsStatus("", "");
 });
 
@@ -2056,28 +2117,48 @@ const SIDEWAY_SLIDER_RANGES = {
   chop_max_crosses:     { min: 0,    max: 20,   step: 1 },
   chop_cooldown_s:      { min: 0,    max: 300,  step: 5 },
 };
+const SW_RIBBON_LABELS = {
+  chop_window_s: "Win",
+  min_efficiency_ratio: "ER",
+  min_range_pct: "Range",
+  chop_max_crosses: "Cross",
+  chop_cooldown_s: "Cool",
+};
+function fmtSidewayValue(name, value) {
+  if (value === null || value === undefined || value === "") return "—";
+  const n = Number(value);
+  if (!isFinite(n)) return String(value);
+  switch (name) {
+    case "chop_window_s": return Math.round(n) + "s";
+    case "min_efficiency_ratio": return n.toFixed(2);
+    case "min_range_pct": return n.toFixed(2) + "%";
+    case "chop_max_crosses": return String(Math.round(n));
+    case "chop_cooldown_s": return Math.round(n) + "s";
+  }
+  return String(value);
+}
 let sidewaysBuilt = false;
 let sidewayMode = "manual";
 let pendingSidewayMode = null;
 
 function applySidewayModeUI() {
   const mode = pendingSidewayMode || sidewayMode;
-  const toggle = $("sidewayModeToggle");
-  if (toggle) {
-    const buttons = toggle.querySelectorAll("button[data-sideway-mode]");
-    buttons.forEach((btn) => {
+  const toggles = [$("sidewayModeToggle"), $("r_sidewayModeToggle")];
+  toggles.forEach((toggle) => {
+    if (!toggle) return;
+    toggle.querySelectorAll("button[data-sideway-mode]").forEach((btn) => {
       const on = btn.dataset.sidewayMode === mode;
       btn.classList.toggle("active", on);
     });
-  }
+  });
   SIDEWAY_NAMES.forEach((name) => {
     const disabled =
       mode === "off" ||
       (mode === "auto" && SIDEWAY_MANUAL_THRESHOLDS.includes(name));
-    const input = $("p_" + name);
-    const slider = $("s_" + name);
-    if (input) input.disabled = disabled;
-    if (slider) slider.disabled = disabled;
+    ["p_", "s_", "rs_"].forEach((prefix) => {
+      const el = $(prefix + name);
+      if (el) el.disabled = disabled;
+    });
   });
   const readout = $("sidewayModeReadout");
   const sw = currentState && currentState.bot ? currentState.bot.sideways : null;
@@ -2151,6 +2232,91 @@ function syncSliderFromNumber(name) {
   slider.value = Math.min(r.max, Math.max(r.min, value));
 }
 
+/* ------------------------------------------- compact sideways filter strip
+   Lives in the second ribbon next to Settings/Config/Square off. It mirrors
+   the Settings -> Sideways filter controls: same SIDEWAY_SLIDER_RANGES,
+   same dirty tracking, same mode rules. */
+let sidewayRibbonBuilt = false;
+
+function buildSidewayRibbon() {
+  const box = $("sidewayRibbonSliders");
+  if (!box || sidewayRibbonBuilt) return;
+  const specs = paramSpecs.filter((spec) => SIDEWAY_NAMES.has(spec.name));
+  if (!specs.length) return;
+  box.innerHTML = specs.map((spec) => {
+    const slider = SIDEWAY_SLIDER_RANGES[spec.name];
+    const label = SW_RIBBON_LABELS[spec.name] || spec.name;
+    return `<label class="sw-rfield" title="${escapeHtml(spec.label)}">` +
+      `<span class="sw-rlabel">${escapeHtml(label)}</span>` +
+      `<input type="range" id="rs_${escapeHtml(spec.name)}" ` +
+      `min="${slider.min}" max="${slider.max}" step="${slider.step}">` +
+      `<span class="sw-rvalue" id="rv_${escapeHtml(spec.name)}">—</span>` +
+      `</label>`;
+  }).join("");
+  box.querySelectorAll("input[type=range]").forEach((el) => {
+    el.addEventListener("input", () => {
+      const name = el.id.replace(/^rs_/, "");
+      const readout = $("rv_" + name);
+      if (readout) readout.textContent = fmtSidewayValue(name, el.value);
+      const input = $("p_" + name);
+      const ms = $("s_" + name);
+      if (input && document.activeElement !== input && !dirtyParams.has(name)) {
+        input.value = el.value;
+      }
+      if (ms && document.activeElement !== ms && !dirtyParams.has(name)) {
+        ms.value = el.value;
+      }
+      dirtyParams.add(name);
+      updateSidewayRibbonApply();
+    });
+  });
+  sidewayRibbonBuilt = true;
+}
+
+function syncRibbonFromNumber(name) {
+  const slider = $("rs_" + name);
+  const readout = $("rv_" + name);
+  const input = $("p_" + name);
+  if (!slider || !readout || !input) return;
+  const value = Number(input.value);
+  const r = SIDEWAY_SLIDER_RANGES[name];
+  if (isFinite(value) && r) {
+    slider.value = Math.min(r.max, Math.max(r.min, value));
+  }
+  readout.textContent = fmtSidewayValue(name, input.value);
+}
+
+function updateSidewayRibbonApply() {
+  const btn = $("btnApplySidewaysRibbon");
+  if (!btn) return;
+  const sidewaysDirty = [...SIDEWAY_NAMES].some((n) => dirtyParams.has(n));
+  btn.disabled = busy || (!sidewaysDirty && pendingSidewayMode === null);
+}
+
+async function applySidewaysRibbon() {
+  if (busy) return;
+  const body = {};
+  for (const name of SIDEWAY_NAMES) {
+    const input = $("p_" + name) || $("rs_" + name);
+    const raw = input ? input.value.trim() : "";
+    if (raw === "") {
+      showNotice("err", "Please fill in the sideways filter value for " + name + ".");
+      return;
+    }
+    body[name] = raw;
+  }
+  body.sideways_mode = pendingSidewayMode || sidewayMode;
+  act("params", { params: body }, () => {
+    for (const name of SIDEWAY_NAMES) dirtyParams.delete(name);
+    sidewayMode = body.sideways_mode;
+    pendingSidewayMode = null;
+    applySidewayModeUI();
+    updateSidewayRibbonApply();
+    showNotice("ok", "Sideways filter applied.");
+  });
+}
+$("btnApplySidewaysRibbon").addEventListener("click", applySidewaysRibbon);
+
 function renderSideways(data) {
   const specs = paramSpecs.filter((spec) => SIDEWAY_NAMES.has(spec.name));
   const values = data.params || {};
@@ -2175,6 +2341,7 @@ function renderSideways(data) {
         `</label>`;
     }).join("");
     sidewaysBuilt = true;
+    buildSidewayRibbon();
     box.querySelectorAll("input").forEach((el) => {
       el.addEventListener("input", () => {
         const isSlider = el.type === "range";
@@ -2186,21 +2353,34 @@ function renderSideways(data) {
           syncSliderFromNumber(name);
         }
         dirtyParams.add(name);
+        syncRibbonFromNumber(name);
+        updateSidewayRibbonApply();
       });
     });
   }
   specs.forEach((spec) => {
     const input = $("p_" + spec.name);
     const slider = $("s_" + spec.name);
+    const rs = $("rs_" + spec.name);
+    const rv = $("rv_" + spec.name);
     if (!input) return;
     if (
       document.activeElement !== input &&
       document.activeElement !== slider &&
+      document.activeElement !== rs &&
       !dirtyParams.has(spec.name)
     ) {
       const value = values[spec.name];
       input.value = (value === null || value === undefined) ? "" : value;
       syncSliderFromNumber(spec.name);
+      if (rs && rv) {
+        const num = (value === null || value === undefined) ? "" : value;
+        const r = SIDEWAY_SLIDER_RANGES[spec.name];
+        if (r && num !== "") {
+          rs.value = Math.min(r.max, Math.max(r.min, Number(num)));
+        }
+        rv.textContent = fmtSidewayValue(spec.name, num);
+      }
     }
   });
   const hint = $("sidewayLiveHint");
@@ -2225,6 +2405,7 @@ function renderSideways(data) {
   }
   sidewayMode = values.sideways_mode || "manual";
   applySidewayModeUI();
+  updateSidewayRibbonApply();
 }
 
 $("sidewayModeToggle").addEventListener("click", (ev) => {
@@ -2232,6 +2413,13 @@ $("sidewayModeToggle").addEventListener("click", (ev) => {
   if (!btn) return;
   pendingSidewayMode = btn.dataset.sidewayMode;
   applySidewayModeUI();
+});
+$("r_sidewayModeToggle").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("button[data-sideway-mode]");
+  if (!btn) return;
+  pendingSidewayMode = btn.dataset.sidewayMode;
+  applySidewayModeUI();
+  updateSidewayRibbonApply();
 });
 
 function collectParams() {
@@ -3187,6 +3375,7 @@ $("btnApplySettings").addEventListener("click", async () => {
     dirtyOrder.clear();
     dirtyLadder.clear();
     dirtySymbol.clear();
+    updateSidewayRibbonApply();
     showSettingsStatus("ok", "Applied — the bot uses these now.");
   });
 });

@@ -355,6 +355,19 @@ class UiParamsEndpointTests(unittest.TestCase):
         self.assertIn('type="range"', html)
         self.assertIn("syncSliderFromNumber", html)
 
+    def test_the_page_has_a_sideways_ribbon_strip(self):
+        with urllib.request.urlopen(self.base + "/", timeout=5) as response:
+            html = response.read().decode()
+        # compact strip in the second ribbon, mirroring the Settings modal
+        self.assertIn('id="sidewayRibbon"', html)
+        self.assertIn('id="r_sidewayModeToggle"', html)
+        self.assertIn('id="btnApplySidewaysRibbon"', html)
+        # sliders are built from the same practical-range table with rs_*/rv_* ids
+        self.assertIn('id="rs_${escapeHtml(spec.name)}"', html)
+        self.assertIn('id="rv_${escapeHtml(spec.name)}"', html)
+        self.assertIn("fmtSidewayValue", html)
+        self.assertIn("updateSidewayRibbonApply", html)
+
     def test_posting_sideways_values_applies_and_enables_status(self):
         self.assertTrue(self.service.start(live=False)["ok"])
         deadline = time.time() + 5.0
